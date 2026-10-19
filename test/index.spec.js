@@ -4,9 +4,23 @@ import {
   waitOnExecutionContext,
   SELF,
 } from "cloudflare:test";
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import worker from "../src";
 import { hashKey } from "../src/crypto.js";
+
+// Direct DB inserts bypass the admin mutation path — the router's in-memory
+// caches (60s providers / 15min models TTL) only reload when `config_version`
+// CHANGES. Note the vitest workers pool isolates D1 storage PER TEST while
+// module state (the router cache) is shared across tests in a file, so each
+// test must force a DISTINCT version value or a later test can hit a stale
+// cache warmed by an earlier one.
+async function setConfigVersion(value) {
+  await env.DB.prepare(
+    "INSERT INTO config (key, value) VALUES ('config_version', ?) ON CONFLICT(key) DO UPDATE SET value = ?"
+  )
+    .bind(value, value)
+    .run();
+}
 
 describe("Vega API", () => {
   // Apply D1 migrations before tests run
@@ -21,7 +35,11 @@ describe("Vega API", () => {
       "CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage_daily(provider_id)",
       "CREATE TABLE IF NOT EXISTS usage_hourly (bucket TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0)",
       "CREATE TABLE IF NOT EXISTS rate_limits (key TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL DEFAULT 0, banned_until INTEGER NOT NULL DEFAULT 0)",
-      "CREATE TABLE IF NOT EXISTS call_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, ip TEXT NOT NULL, provider_id TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 1, request_id TEXT NOT NULL DEFAULT '', is_stream INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '{}')",
+      // call_logs must mirror the full production schema (migrations 0005 + 0008):
+      // recordUsage INSERTs cache_read_input_tokens / cache_creation_input_tokens /
+      // api_key_name, and the runtime self-heal only runs once per isolate while
+      // the vitest workers pool resets D1 storage per test.
+      "CREATE TABLE IF NOT EXISTS call_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, ip TEXT NOT NULL, provider_id TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 1, request_id TEXT NOT NULL DEFAULT '', is_stream INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '{}', cache_read_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, api_key_name TEXT NOT NULL DEFAULT '')",
       "CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON call_logs(timestamp)",
       "CREATE INDEX IF NOT EXISTS idx_logs_provider ON call_logs(provider_id)",
       "CREATE INDEX IF NOT EXISTS idx_call_logs_request_id ON call_logs(request_id)",
@@ -137,6 +155,125 @@ describe("Vega API", () => {
     await waitOnExecutionContext(ctx);
     // May succeed (first setup) or fail (already set)
     expect([200, 400]).toContain(response.status);
+  });
+
+  // ---- /v1/images/generations ----
+  // NOTE: keep before the per-key quota test — these rely on public mode.
+  it("requires model and prompt in image generation", async () => {
+    // Missing model
+    let request = new Request("http://example.com/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "a cat" }),
+    });
+    let ctx = createExecutionContext();
+    let response = await worker.fetch(request, env, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.message).toContain("model");
+
+    // Missing prompt
+    request = new Request("http://example.com/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-image-1" }),
+    });
+    ctx = createExecutionContext();
+    response = await worker.fetch(request, env, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.message).toContain("prompt");
+  });
+
+  it("rejects image generation when only non-image providers match", async () => {
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-anthropic-img-test', 'anthropic', 'Anthropic Img Test', 1, '{}', '[\"claude-no-image\"]', 5, '[]')"
+    ).run();
+    // Direct DB inserts bypass the admin mutation path — force a distinct
+    // config_version so the router caches reload (see setConfigVersion).
+    await setConfigVersion("9101");
+
+    const request = new Request("http://example.com/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "claude-no-image", prompt: "a cat" }),
+    });
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(request, env, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(400);
+    const data = await response.json();
+    expect(data.error.message).toContain("No image-capable provider");
+    expect(data.error.message).toContain("anthropic");
+  });
+
+  it("passes image generation through to OpenAI-compatible providers", async () => {
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-openai-img-test', 'openai', 'OpenAI Img Test', 1, ?, '[\"gpt-image-1\"]', 5, '[]')"
+    )
+      .bind(JSON.stringify({ apiKey: "sk-test-image", baseUrl: "https://api.example.com/v1" }))
+      .run();
+    await setConfigVersion("9102");
+
+    // Stub fetch: /images/generations → mock image response; everything else
+    // (e.g. the provider model-list fetch) → empty list, no real network.
+    const fetchMock = vi.fn(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/images/generations")) {
+        return new Response(
+          JSON.stringify({
+            id: "img-upstream",
+            object: "list",
+            created: 111,
+            data: [{ b64_json: "AAAA" }],
+            usage: {
+              total_tokens: 30,
+              input_tokens: 10,
+              output_tokens: 20,
+              input_tokens_details: { text_tokens: 10, image_tokens: 0 },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const request = new Request("http://example.com/v1/images/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-image-1", prompt: "a cat", n: 1 }),
+      });
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(request, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(response.status).toBe(200);
+      const data = await response.json();
+      expect(data.data[0].b64_json).toBe("AAAA");
+      expect(data.usage.input_tokens).toBe(10);
+
+      // Upstream received the request verbatim (no stream flag injected)
+      const upstreamCall = fetchMock.mock.calls.find(([u]) => String(u).includes("/images/generations"));
+      expect(upstreamCall).toBeDefined();
+      const sentBody = JSON.parse(upstreamCall[1].body);
+      expect(sentBody.model).toBe("gpt-image-1");
+      expect(sentBody.prompt).toBe("a cat");
+      expect(sentBody.stream).toBeUndefined();
+
+      // Usage recorded with image tokens
+      const row = await env.DB.prepare(
+        "SELECT prompt_tokens, completion_tokens, success FROM call_logs WHERE model = 'gpt-image-1' ORDER BY id DESC LIMIT 1"
+      ).first();
+      expect(row.prompt_tokens).toBe(10);
+      expect(row.completion_tokens).toBe(20);
+      expect(row.success).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   // ---- Per-key quota ----

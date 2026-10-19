@@ -4,6 +4,15 @@
 import type { Context } from 'hono';
 
 /**
+ * Combine two AbortSignals — the result aborts when either input fires.
+ * Uses AbortSignal.any when available (Workers compat date ≥ 2024).
+ */
+export function anySignal(a: AbortSignal, b?: AbortSignal): AbortSignal {
+	if (!b) return a;
+	return AbortSignal.any([a, b]);
+}
+
+/**
  * Resolve the client IP across deployment platforms:
  *   - Cloudflare: `CF-Connecting-IP`
  *   - Vercel:     `x-forwarded-for` (first entry) or `x-real-ip`

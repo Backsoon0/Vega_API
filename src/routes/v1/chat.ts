@@ -16,9 +16,9 @@ import { recordUsage, extractCacheTokens, extractOpenAICacheTokens } from '../..
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
-import { toJsonErrorBody } from '../../upstream-errors.js';
+import { toJsonErrorBody, buildErrorHeaders } from '../../upstream-errors.js';
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
-import { getClientIp } from '../../request-util.js';
+import { getClientIp, anySignal } from '../../request-util.js';
 
 export const v1ChatRoutes = new Hono<{ Bindings: Env }>();
 
@@ -30,37 +30,6 @@ const MAX_BODY_SIZE = 5_242_880;
 const FATAL_4XX = new Set([400, 401, 403]);
 
 // ---- Helpers ----
-
-/**
- * Build error response headers with retry guidance for the client.
- * Passes through Retry-After from upstream, sets x-should-retry based on status.
- */
-function buildErrorHeaders(
-	baseHeaders: Record<string, string>,
-	upstreamStatus: number,
-	upstreamHeaders?: Headers,
-): Record<string, string> {
-	const headers: Record<string, string> = { ...baseHeaders };
-	// Passthrough Retry-After from upstream (rate limit, maintenance)
-	if (upstreamHeaders) {
-		const retryAfter = upstreamHeaders.get('Retry-After') || upstreamHeaders.get('retry-after');
-		if (retryAfter) headers['Retry-After'] = retryAfter;
-	}
-	// Signal client SDKs whether to retry
-	if (upstreamStatus === 429 || upstreamStatus >= 500) {
-		headers['x-should-retry'] = 'true';
-	} else {
-		headers['x-should-retry'] = 'false';
-	}
-	return headers;
-}
-
-/** Combine two AbortSignals — cancels when either fires. Uses AbortSignal.any when available. */
-function anySignal(a: AbortSignal, b?: AbortSignal): AbortSignal {
-	if (!b) return a;
-	// AbortSignal.any is available on Workers (compat date ≥ 2024)
-	return AbortSignal.any([a, b]);
-}
 
 /** JSON-escape a string for inline embedding (faster than full object stringify) */
 function escJson(s: string): string {

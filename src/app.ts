@@ -27,6 +27,7 @@ import { adminRouteTopologyRoutes } from './routes/admin/routes.js';
 import { adminAliasRoutes } from './routes/admin/aliases.js';
 import { v1ModelRoutes } from './routes/v1/models.js';
 import { v1ChatRoutes } from './routes/v1/chat.js';
+import { v1ImageRoutes } from './routes/v1/images.js';
 import { v1betaModelRoutes } from './routes/v1beta/models.js';
 import { v1betaChatRoutes } from './routes/v1beta/chat.js';
 import { anthropicMessagesRoutes } from './routes/anthropic/messages.js';
@@ -54,7 +55,7 @@ app.get('/health', async (c) => {
 		platform: runtime.platform,
 		database: runtime.database,
 		providers: enabled,
-		routes: ['/', '/health', '/v1/chat/completions', '/v1/models', '/v1beta/models', '/v1beta/models/:model:generateContent', '/anthropic/v1/messages'],
+		routes: ['/', '/health', '/v1/chat/completions', '/v1/images/generations', '/v1/models', '/v1beta/models', '/v1beta/models/:model:generateContent', '/anthropic/v1/messages'],
 	});
 });
 
@@ -75,6 +76,7 @@ app.use('/v1/*', clientAuthMiddleware());
 
 app.route('/v1', v1ModelRoutes);
 app.route('/v1', v1ChatRoutes);
+app.route('/v1', v1ImageRoutes);
 
 // ---- /v1beta/* Gemini-native API routes ----
 app.use('/v1beta/*', clientAuthMiddleware());
