@@ -14,11 +14,64 @@ export async function getConfig(env: Env, key: string): Promise<string | null> {
   return row?.value ?? null;
 }
 
+// ---- Hot-key TTL cache (per isolate) ----
+//
+// Read-through cache for config keys read on EVERY client request
+// (client_api_key, failover_enabled). D1 reads are I/O (free-tier CPU doesn't
+// count them), but they still cost latency, D1 daily row-read quota, and an
+// AES-GCM decrypt per call for encrypted values.
+//
+// Semantics: writes through setConfig/deleteConfig invalidate the affected key
+// on THIS isolate immediately; other isolates converge within the TTL (the same
+// stale window the router's providers cache already accepts). `config_version`
+// is deliberately NOT cached here — it is the cross-isolate invalidation signal
+// for the router caches and must stay fresh.
+
+interface ConfigCacheEntry {
+  value: string | null;
+  expiresAt: number;
+}
+
+const configCache = new Map<string, ConfigCacheEntry>();
+/** bumped on every write, so a read that raced a write never caches stale data */
+let configWriteGen = 0;
+/** in-flight reads, so concurrent cold requests don't stampede D1 */
+const configCachePromises = new Map<string, Promise<string | null>>();
+
+/** Test/admin hook: drop every cached config value (mirrors invalidateCaches). */
+export function invalidateConfigCache(): void {
+  configCache.clear();
+  configWriteGen++;
+  configCachePromises.clear();
+}
+
+async function getConfigCached(env: Env, key: string, ttlMs: number): Promise<string | null> {
+  const now = Date.now();
+  const hit = configCache.get(key);
+  if (hit && now < hit.expiresAt) return hit.value;
+
+  let read = configCachePromises.get(key);
+  if (!read) {
+    read = getConfig(env, key).finally(() => configCachePromises.delete(key));
+    configCachePromises.set(key, read);
+  }
+  const genBeforeRead = configWriteGen;
+  const value = await read;
+  // Cache only if no write invalidated this key while we were reading. The
+  // check + set below is synchronous, so no write can slip in between.
+  if (genBeforeRead === configWriteGen) {
+    configCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
+  return value;
+}
+
 async function setConfig(env: Env, key: string, value: string): Promise<void> {
   await env.DB
     .prepare('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)')
     .bind(key, value)
     .run();
+  configCache.delete(key);
+  configWriteGen++;
 }
 
 async function deleteConfig(env: Env, key: string): Promise<void> {
@@ -26,6 +79,8 @@ async function deleteConfig(env: Env, key: string): Promise<void> {
     .prepare('DELETE FROM config WHERE key = ?')
     .bind(key)
     .run();
+  configCache.delete(key);
+  configWriteGen++;
 }
 
 // ---- Config version (for cache invalidation) ----
@@ -253,13 +308,27 @@ export async function setAdminPassword(env: Env, hash: string): Promise<void> {
 
 // ---- Client API Key ----
 
+/** TTL for hot config keys — same staleness window the auth key cache accepts. */
+const HOT_KEY_TTL_MS = 60_000;
+
+/**
+ * Client API key (legacy single key). Read on EVERY request by the auth
+ * middleware, so the D1 read AND the AES-GCM decrypt are cached per isolate.
+ * Writes via setClientApiKey invalidate immediately (same isolate).
+ */
 export async function getClientApiKey(env: Env): Promise<string | null> {
-  const raw = await getConfig(env, 'client_api_key');
+  const cached = configCache.get('__decrypted_client_api_key__');
+  if (cached && Date.now() < cached.expiresAt) return cached.value;
+
+  const raw = await getConfigCached(env, 'client_api_key', HOT_KEY_TTL_MS);
   if (!raw) return null;
-  return decrypt(env, raw);
+  const decrypted = await decrypt(env, raw);
+  configCache.set('__decrypted_client_api_key__', { value: decrypted, expiresAt: Date.now() + HOT_KEY_TTL_MS });
+  return decrypted;
 }
 
 export async function setClientApiKey(env: Env, key: string | null): Promise<void> {
+	configCache.delete('__decrypted_client_api_key__');
 	if (!key) {
 		await deleteConfig(env, 'client_api_key');
 	} else {
@@ -518,7 +587,7 @@ export async function findApiKeyNameByHash(
 // ---- Failover config ----
 
 export async function getFailoverEnabled(env: Env): Promise<boolean> {
-	const raw = await getConfig(env, 'failover_enabled');
+	const raw = await getConfigCached(env, 'failover_enabled', HOT_KEY_TTL_MS);
 	if (raw === null) return true; // enabled by default
 	return raw !== '0';
 }

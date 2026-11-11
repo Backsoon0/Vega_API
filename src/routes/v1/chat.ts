@@ -523,15 +523,20 @@ async function handleOpenAIDirectStream(
 						continue;
 					}
 
-					// Flush a held finish chunk before any other data event, except a
-					// usage-only chunk (whose counts merge into the held chunk below).
-					if (pendingFinishReason !== null
-						&& !(json.indexOf('"usage"') >= 0 && json.indexOf('"finish_reason":"') < 0)) {
-						emitFinishChunk(undefined);
-					}
+				// Line-feature scan, computed once per line and reused by every
+				// branch below — the plain-delta fast path pays 3 scans instead of 6.
+				const usageIdx = json.indexOf('"usage"');
+				const frIdx = json.indexOf('"finish_reason":"');
+				const errIdx = json.indexOf('"error"');
 
-					// Error chunk from upstream (e.g., rate limit, quota exhausted)
-					if (json.indexOf('"error"') >= 0) {
+				// Flush a held finish chunk before any other data event, except a
+				// usage-only chunk (whose counts merge into the held chunk below).
+				if (pendingFinishReason !== null && !(usageIdx >= 0 && frIdx < 0)) {
+					emitFinishChunk(undefined);
+				}
+
+				// Error chunk from upstream (e.g., rate limit, quota exhausted)
+				if (errIdx >= 0) {
 						try {
 							const parsed = JSON.parse(json);
 							if (parsed?.error) {
@@ -543,8 +548,8 @@ async function handleOpenAIDirectStream(
 						continue;
 					}
 
-				// Usage-only chunk (choices empty, usage present — captures token counts from chunks like {"choices":[],"usage":{...}})
-				if (json.indexOf('"usage"') >= 0 && json.indexOf('"finish_reason":"') < 0) {
+			// Usage-only chunk (choices empty, usage present — captures token counts from chunks like {"choices":[],"usage":{...}})
+			if (usageIdx >= 0 && frIdx < 0) {
 					try {
 						const parsed = JSON.parse(json);
 						if (parsed?.usage) {
@@ -563,8 +568,8 @@ async function handleOpenAIDirectStream(
 					} catch { /* ignore parse errors */ }
 				}
 
-				// Finish event: extract usage, rewrite with our id/created/model
-				if (json.indexOf('"finish_reason":"') >= 0) {
+			// Finish event: extract usage, rewrite with our id/created/model
+			if (frIdx >= 0) {
 						try {
 							const parsed = JSON.parse(json);
 							const usage = parsed?.usage;

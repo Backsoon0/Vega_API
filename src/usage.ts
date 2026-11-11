@@ -3,7 +3,7 @@
 // Call logs persisted in D1 with configurable retention limit (default 10000 rows,
 // editable in the admin panel via config key `log_retention_limit`)
 
-import type { Env, UsageRecord } from './types.js';
+import type { Env, UsageRecord, DBPrepared } from './types.js';
 import { getLogRetentionLimit } from './config.js';
 
 function isoDate(): string {
@@ -68,35 +68,42 @@ export async function recordUsage(
     const today = isoDate();
     const now = new Date().toISOString();
 
+    // Collect every statement, then commit in ONE D1 roundtrip via batch()
+    // when available (D1 native — implicit transaction). Fallback: sequential
+    // run(), which is exactly the previous behavior.
+    const stmts: DBPrepared[] = [];
+
     // Upsert daily aggregate
-    await env.DB
-      .prepare(
-        `INSERT INTO usage_daily (date, provider_id, model, calls, prompt_tokens, completion_tokens)
-         VALUES (?, ?, ?, 1, ?, ?)
-         ON CONFLICT(date, provider_id, model) DO UPDATE SET
-           calls = usage_daily.calls + 1,
-           prompt_tokens = usage_daily.prompt_tokens + ?,
-           completion_tokens = usage_daily.completion_tokens + ?`
-      )
-      .bind(today, providerId, model, usage.prompt, usage.completion, usage.prompt, usage.completion)
-      .run();
+    stmts.push(
+      env.DB
+        .prepare(
+          `INSERT INTO usage_daily (date, provider_id, model, calls, prompt_tokens, completion_tokens)
+           VALUES (?, ?, ?, 1, ?, ?)
+           ON CONFLICT(date, provider_id, model) DO UPDATE SET
+             calls = usage_daily.calls + 1,
+             prompt_tokens = usage_daily.prompt_tokens + ?,
+             completion_tokens = usage_daily.completion_tokens + ?`
+        )
+        .bind(today, providerId, model, usage.prompt, usage.completion, usage.prompt, usage.completion)
+    );
 
     // Insert into call_logs (includes new columns from migration 0005 + 0008)
-    await env.DB
-      .prepare(
-        `INSERT INTO call_logs (timestamp, ip, provider_id, model, prompt_tokens, completion_tokens, duration_ms, success, request_id, is_stream, extra, cache_read_input_tokens, cache_creation_input_tokens, api_key_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        now, ip, providerId, model,
-        usage.prompt || 0, usage.completion || 0,
-        durationMs, success ? 1 : 0,
-        requestId, isStream ? 1 : 0,
-        JSON.stringify(extra),
-        cacheReadInputTokens, cacheCreationInputTokens,
-        apiKeyName,
-      )
-      .run();
+    stmts.push(
+      env.DB
+        .prepare(
+          `INSERT INTO call_logs (timestamp, ip, provider_id, model, prompt_tokens, completion_tokens, duration_ms, success, request_id, is_stream, extra, cache_read_input_tokens, cache_creation_input_tokens, api_key_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          now, ip, providerId, model,
+          usage.prompt || 0, usage.completion || 0,
+          durationMs, success ? 1 : 0,
+          requestId, isStream ? 1 : 0,
+          JSON.stringify(extra),
+          cacheReadInputTokens, cacheCreationInputTokens,
+          apiKeyName,
+        )
+    );
 
     // Per-key daily aggregate (quota enforcement + per-key report charts).
     // Keyed by key NAME (the only attribution available at every call site);
@@ -104,17 +111,39 @@ export async function recordUsage(
     if (apiKeyName) {
       const p = usage.prompt || 0;
       const co = usage.completion || 0;
-      await env.DB
+      stmts.push(
+        env.DB
+          .prepare(
+            `INSERT INTO key_usage_daily (key_name, date, calls, prompt_tokens, completion_tokens)
+             VALUES (?, ?, 1, ?, ?)
+             ON CONFLICT(key_name, date) DO UPDATE SET
+               calls = key_usage_daily.calls + 1,
+               prompt_tokens = key_usage_daily.prompt_tokens + ?,
+               completion_tokens = key_usage_daily.completion_tokens + ?`
+          )
+          .bind(apiKeyName, today, p, co, p, co)
+      );
+    }
+
+    // Hour-granular totals (UTC hour key) — lets the admin report re-bucket by the
+    // VIEWER's local day, which usage_daily (UTC dates) cannot do on its own.
+    stmts.push(
+      env.DB
         .prepare(
-          `INSERT INTO key_usage_daily (key_name, date, calls, prompt_tokens, completion_tokens)
-           VALUES (?, ?, 1, ?, ?)
-           ON CONFLICT(key_name, date) DO UPDATE SET
-             calls = key_usage_daily.calls + 1,
-             prompt_tokens = key_usage_daily.prompt_tokens + ?,
-             completion_tokens = key_usage_daily.completion_tokens + ?`
+          `INSERT INTO usage_hourly (bucket, calls, prompt_tokens, completion_tokens)
+           VALUES (?, 1, ?, ?)
+           ON CONFLICT(bucket) DO UPDATE SET
+             calls = usage_hourly.calls + 1,
+             prompt_tokens = usage_hourly.prompt_tokens + ?,
+             completion_tokens = usage_hourly.completion_tokens + ?`
         )
-        .bind(apiKeyName, today, p, co, p, co)
-        .run();
+        .bind(now.slice(0, 13), usage.prompt || 0, usage.completion || 0, usage.prompt || 0, usage.completion || 0)
+    );
+
+    if (env.DB.batch) {
+      await env.DB.batch(stmts);
+    } else {
+      for (const stmt of stmts) await stmt.run();
     }
 
     // Probabilistic cleanup: ~1% of calls. Retention limit is read from D1 config
@@ -125,22 +154,6 @@ export async function recordUsage(
       await pruneCallLogs(env, maxRows);
       await pruneUsageHourly(env, USAGE_HOURLY_RETENTION_HOURS);
     }
-
-    // Hour-granular totals (UTC hour key) — lets the admin report re-bucket by the
-    // VIEWER's local day, which usage_daily (UTC dates) cannot do on its own.
-    // Written last on purpose: if this table is ever missing, the day/key/log
-    // writes above have already landed.
-    await env.DB
-      .prepare(
-        `INSERT INTO usage_hourly (bucket, calls, prompt_tokens, completion_tokens)
-         VALUES (?, 1, ?, ?)
-         ON CONFLICT(bucket) DO UPDATE SET
-           calls = usage_hourly.calls + 1,
-           prompt_tokens = usage_hourly.prompt_tokens + ?,
-           completion_tokens = usage_hourly.completion_tokens + ?`
-      )
-      .bind(now.slice(0, 13), usage.prompt || 0, usage.completion || 0, usage.prompt || 0, usage.completion || 0)
-      .run();
   } catch (err) {
     console.error('Usage tracking error:', (err as Error).message);
   }

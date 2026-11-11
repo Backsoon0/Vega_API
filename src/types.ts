@@ -148,6 +148,12 @@ export interface DBPrepared {
 
 export interface DBClient {
 	prepare(sql: string): DBPrepared;
+	/**
+	 * Execute multiple statements in one roundtrip (D1 native batch — implicit
+	 * transaction). Optional: callers must fall back to sequential run() when
+	 * the adapter (e.g. legacy Neon path) doesn't provide it.
+	 */
+	batch?(stmts: DBPrepared[]): Promise<DBResult<Record<string, unknown>>[]>;
 }
 
 export interface Env {

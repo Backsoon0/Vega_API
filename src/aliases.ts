@@ -135,6 +135,7 @@ export async function upsertAlias(env: Env, input: AliasInput, id?: number): Pro
 			)
 			.bind(alias, target, providerId, enabled ? 1 : 0, description, nowIso(), existingId)
 			.run();
+		invalidateAliasCache();
 		return (await getAliasById(env, existingId))!;
 	}
 
@@ -144,6 +145,7 @@ export async function upsertAlias(env: Env, input: AliasInput, id?: number): Pro
 		)
 		.bind(alias, target, providerId, enabled ? 1 : 0, description)
 		.run();
+	invalidateAliasCache();
 	// D1 reports meta.last_row_id; the Neon adapter always returns 0 — fall back
 	// to a lookup by the UNIQUE alias name so both platforms read the row back.
 	const newId = Number(res.meta.last_row_id);
@@ -159,6 +161,7 @@ export async function deleteAlias(env: Env, id: number): Promise<boolean> {
 		.prepare('DELETE FROM model_aliases WHERE id = ?')
 		.bind(id)
 		.run();
+	invalidateAliasCache();
 	return (res.meta.changes ?? 0) > 0;
 }
 
@@ -167,19 +170,67 @@ export async function setAliasEnabled(env: Env, id: number, enabled: boolean): P
 		.prepare('UPDATE model_aliases SET enabled = ?, updated_at = ? WHERE id = ?')
 		.bind(enabled ? 1 : 0, nowIso(), id)
 		.run();
+	invalidateAliasCache();
 	return (res.meta.changes ?? 0) > 0;
 }
 
+// ---- Alias cache (per isolate) ----
+//
+// resolveAlias runs on EVERY chat request (router entry), and most deployments
+// have zero aliases — that D1 read per request was pure overhead. The full
+// alias→rule map is cached for 60s; write paths below invalidate immediately on
+// this isolate. Cross-isolate convergence within the TTL matches the semantics
+// the router's providers cache already accepts.
+
+const ALIAS_CACHE_TTL_MS = 60_000;
+let aliasMap: Map<string, ModelAlias> | null = null;
+let aliasMapAt = 0;
+let aliasMapPromise: Promise<Map<string, ModelAlias>> | null = null;
+
+/** Test/admin hook: drop the cached alias map (mirrors invalidateCaches). */
+export function invalidateAliasCache(): void {
+	aliasMap = null;
+	aliasMapAt = 0;
+	aliasMapPromise = null;
+}
+
+async function getAliasMap(env: Env): Promise<Map<string, ModelAlias>> {
+	if (aliasMap && Date.now() - aliasMapAt < ALIAS_CACHE_TTL_MS) return aliasMap;
+	if (!aliasMapPromise) {
+		aliasMapPromise = listAliases(env)
+			.then((rules) => {
+				const map = new Map<string, ModelAlias>();
+				for (const r of rules) map.set(r.alias, r);
+				aliasMap = map;
+				aliasMapAt = Date.now();
+				return map;
+			})
+			.finally(() => {
+				aliasMapPromise = null;
+			});
+	}
+	return aliasMapPromise;
+}
+
 /**
- * Resolve a requested model name through the alias chain. Pure-ish (reads the DB
- * once per hop) — returns the final target model name, or the original name when
- * no (enabled) alias applies. Throws only on a runaway cycle (should never happen
- * given save-time cycle checks, but guards against hand-edited DB rows).
+ * Resolve a requested model name through the alias chain — from the cached map,
+ * so the common no-alias case costs zero D1 reads. Returns the final target
+ * model name, or the original name when no (enabled) alias applies or the
+ * cache could not be loaded. Throws only on a runaway cycle (should never
+ * happen given save-time cycle checks, but guards hand-edited DB rows).
  */
 export async function resolveAlias(env: Env, modelId: string): Promise<string> {
+	let map: Map<string, ModelAlias>;
+	try {
+		map = await getAliasMap(env);
+	} catch {
+		// Cache load failure (e.g. table missing on a brand-new DB) — resolve to
+		// the original name rather than failing the request.
+		return modelId;
+	}
 	let current = modelId;
 	for (let depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
-		const rule = await getAlias(env, current);
+		const rule = map.get(current);
 		if (!rule || !rule.enabled) return current;
 		if (rule.target === current) return current; // safety: self-reference guard
 		current = rule.target;

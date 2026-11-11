@@ -2,10 +2,9 @@
 // Model routing: cache management, provider lookup, model aggregation
 
 import type { Env, Provider, Model, ProviderHandler } from './types.js';
-import { listProviders, getFailoverEnabled } from './config.js';
-import { getConfigVersion } from './config.js';
+import { listProviders, getFailoverEnabled, getConfigVersion, invalidateConfigCache } from './config.js';
 import { getCircuitState } from './circuit-breaker.js';
-import { resolveAlias } from './aliases.js';
+import { resolveAlias, invalidateAliasCache } from './aliases.js';
 import * as VertexProvider from './providers/vertex.js';
 import * as AiStudioProvider from './providers/ai-studio.js';
 import * as OpenAIProvider from './providers/openai.js';
@@ -297,6 +296,11 @@ export function invalidateCaches(): void {
 	cachedModelsAt = 0;
 	cachedModelsVersion = -1;
 	modelsPromise = null;
+	// Hot-path caches introduced for per-request D1-read elimination — tests
+	// that seed the DB directly (bypassing the admin mutation paths) rely on
+	// this hook to reset them too.
+	invalidateConfigCache();
+	invalidateAliasCache();
 }
 
 // ---- Route topology (admin visualization DTO) ----

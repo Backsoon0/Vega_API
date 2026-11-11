@@ -145,4 +145,17 @@ export class NeonDBClient implements DBClient {
 	prepare(sql: string): DBPrepared {
 		return new NeonPrepared(this.client, translateToPg(sql));
 	}
+
+	/**
+	 * Batch interface alignment with D1. Executed sequentially (not an implicit
+	 * transaction like D1's batch) — identical to the previous one-by-one run()
+	 * behavior, just funneled through a single call site.
+	 */
+	async batch(stmts: DBPrepared[]): Promise<DBResult<Record<string, unknown>>[]> {
+		const results: DBResult<Record<string, unknown>>[] = [];
+		for (const stmt of stmts) {
+			results.push(await stmt.run());
+		}
+		return results;
+	}
 }
