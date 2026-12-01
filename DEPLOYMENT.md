@@ -6,6 +6,7 @@ Vega API runs the **same Hono application** on two platforms:
 |----------|---------|----------|-------------|
 | Cloudflare Workers | Worker (`wrangler`) | **D1** (`binding: DB`) | `src/index.ts` |
 | Vercel | Node Serverless (`@vercel/node` runtime) | **Neon** (Postgres) | `api/index.ts` |
+| Google Cloud Run | Node Container (`Dockerfile`) | **Neon** (Postgres) | `cloudrun/server.ts` |
 
 The shared Hono app lives in `src/app.ts`. Both entries call `prepareRuntime(env)`
 (one-time schema init + circuit-breaker config load) then `app.fetch(request, env, ctx)`.
@@ -111,7 +112,44 @@ npm run deploy                # build UI + deploy Worker + static assets
 - **Request body limit:** Vercel Node functions cap request bodies at ~4.5 MB
   (Cloudflare allows more), so the app's own 5 MB limit is effectively 4.5 MB on
   Vercel — very large multimodal payloads may need to be downsized there.
-- You can keep both deployments in the same repo: Cloudflare uses `src/index.ts`
-  (D1), Vercel uses `api/index.ts` (Neon). The `PGURL`/`DATABASE_URL` env var toggles the
-  database engine, and the admin **设置 → 部署与数据库** card shows the detected
-  platform + database.
+- You can keep all deployments in the same repo: Cloudflare uses `src/index.ts`
+  (D1), Vercel uses `api/index.ts` (Neon), and Cloud Run uses `cloudrun/server.ts`
+  (Neon). The `PGURL`/`DATABASE_URL` env var toggles the database engine, and the
+  admin **设置 → 部署与数据库** card shows the detected platform + database.
+
+---
+
+## Google Cloud Run + Cloud Build (Neon Postgres)
+
+`cloudrun/server.ts` runs the same Hono app on Node.js (`0.0.0.0:$PORT`), serves the
+built SvelteKit admin UI from `admin-ui/build/`, and connects to Neon Postgres via
+`api/neon.ts`.
+
+### Option A: Deploy directly from source (Cloud Build runs `Dockerfile` automatically)
+
+```bash
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+
+gcloud run deploy vega-api \
+  --source . \
+  --region asia-east1 \
+  --allow-unauthenticated \
+  --timeout 300 \
+  --set-env-vars "DATABASE=postgres,PGURL=postgresql://...,ENCRYPTION_KEY=..."
+```
+
+> Tip: For production, store `ENCRYPTION_KEY` and `PGURL` in Google Secret Manager
+> and pass `--set-secrets "ENCRYPTION_KEY=vega-encryption-key:latest,PGURL=vega-pgurl:latest"`.
+
+### Option B: CI/CD with `cloudbuild.yaml`
+
+1. Create an Artifact Registry Docker repository once:
+   ```bash
+   gcloud artifacts repositories create vega-api --repository-format=docker --location=asia-east1
+   ```
+2. Ensure the Cloud Build service account has `roles/run.builder` (or `roles/run.admin`
+   + `roles/iam.serviceAccountUser`) and `roles/artifactregistry.writer`.
+3. Create a Cloud Build trigger pointing to `cloudbuild.yaml` (or run manually with
+   `gcloud builds submit --config=cloudbuild.yaml`). Subsequent deploys preserve
+   existing environment variables and Secret Manager bindings configured on the
+   Cloud Run service.

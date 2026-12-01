@@ -188,7 +188,7 @@
 			<div class="row" style="flex-wrap:wrap;gap:12px">
 				<div class="deploy-chip">
 					<span class="deploy-label"><HardDrive class="w-3 h-3" stroke-width={1.6} /> 部署平台</span>
-					<span class="deploy-value">{deploymentModel}{platform === 'vercel' && nodeVersion ? ` · Node ${nodeVersion}` : ''}</span>
+					<span class="deploy-value">{deploymentModel}{(platform === 'vercel' || platform === 'cloudrun') && nodeVersion ? ` · Node ${nodeVersion}` : ''}</span>
 				</div>
 				<div class="deploy-chip">
 					<span class="deploy-label"><Database class="w-3 h-3" stroke-width={1.6} /> 数据库</span>

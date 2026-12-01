@@ -15,7 +15,9 @@
     "dev:ui": "npm -w admin-ui run dev",
     "db:migrate": "wrangler d1 migrations apply vega-api-db",
     "db:migrate:local": "wrangler d1 migrations apply vega-api-db --local",
-    "vercel:build": "npm run build:ui"
+    "vercel:build": "npm run build:ui",
+    "build:cloudrun": "esbuild cloudrun/server.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.mjs --packages=external",
+    "start:cloudrun": "node dist/server.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.12.4",

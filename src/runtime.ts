@@ -7,38 +7,49 @@
 
 import type { Env } from './types.js';
 
-export type PlatformKind = 'cloudflare' | 'vercel';
+export type PlatformKind = 'cloudflare' | 'vercel' | 'cloudrun';
 export type DatabaseKind = 'd1' | 'neon';
 
 export interface RuntimeStatus {
-	/** Deployment platform: "cloudflare" (Workers) or "vercel" (Serverless). */
+	/** Deployment platform: "cloudflare" (Workers), "vercel" (Serverless), or "cloudrun" (Cloud Run). */
 	platform: PlatformKind;
-	/** Database engine: "d1" (Cloudflare D1) or "neon" (Vercel Neon Postgres). */
+	/** Database engine: "d1" (Cloudflare D1) or "neon" (Neon Postgres). */
 	database: DatabaseKind;
 	/** Human-readable deployment model label. */
 	deploymentModel: string;
 	/** Database host or engine label (no credentials leaked). */
 	databaseHost: string;
-	/** Node.js version when running on Vercel, otherwise undefined. */
+	/** Node.js version when running on Node (Vercel / Cloud Run), otherwise undefined. */
 	nodeVersion?: string;
+}
+
+/** Read a Node `process.env` variable safely across Node and workerd. */
+function readProcessEnv(name: string): string | undefined {
+	try {
+		return typeof process !== 'undefined' ? (process.env as Record<string, string | undefined>)?.[name] : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** True when running inside a Vercel serverless function. */
 function isVercel(): boolean {
 	// `process` exists under `nodejs_compat` in workerd too, but `VERCEL` is only
-	// set by Vercel. Guard the reference so non-node runtimes don't throw.
-	try {
-		return typeof process !== 'undefined' && !!((process.env as Record<string, string | undefined>)?.VERCEL);
-	} catch {
-		return false;
-	}
+	// set by Vercel.
+	return !!readProcessEnv('VERCEL');
+}
+
+/** True when running inside a Google Cloud Run container (`K_SERVICE` is injected by Cloud Run). */
+function isCloudRun(): boolean {
+	return !!readProcessEnv('K_SERVICE');
 }
 
 /** Resolve the deployment platform (explicit env var wins, then auto-detect). */
 export function detectPlatform(env: Env): PlatformKind {
-	if (env.DEPLOYMENT_PLATFORM === 'vercel' || env.DEPLOYMENT_PLATFORM === 'cloudflare') {
+	if (env.DEPLOYMENT_PLATFORM === 'vercel' || env.DEPLOYMENT_PLATFORM === 'cloudflare' || env.DEPLOYMENT_PLATFORM === 'cloudrun') {
 		return env.DEPLOYMENT_PLATFORM;
 	}
+	if (isCloudRun()) return 'cloudrun';
 	return isVercel() ? 'vercel' : 'cloudflare';
 }
 
@@ -71,6 +82,12 @@ function databaseHost(env: Env): string {
 	return 'Cloudflare D1';
 }
 
+const DEPLOYMENT_MODEL_LABELS: Record<PlatformKind, string> = {
+	cloudflare: 'Cloudflare Workers',
+	vercel: 'Vercel Serverless (Node)',
+	cloudrun: 'Google Cloud Run (Node)',
+};
+
 /** Full runtime report for the admin panel. */
 export function getRuntimeStatus(env: Env): RuntimeStatus {
 	const platform = detectPlatform(env);
@@ -78,9 +95,9 @@ export function getRuntimeStatus(env: Env): RuntimeStatus {
 	return {
 		platform,
 		database,
-		deploymentModel: platform === 'vercel' ? 'Vercel Serverless (Node)' : 'Cloudflare Workers',
+		deploymentModel: DEPLOYMENT_MODEL_LABELS[platform],
 		databaseHost: databaseHost(env),
-		nodeVersion: platform === 'vercel' ? tryNodeVersion() : undefined,
+		nodeVersion: platform === 'cloudflare' ? undefined : tryNodeVersion(),
 	};
 }
 

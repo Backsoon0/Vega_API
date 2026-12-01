@@ -1,0 +1,45 @@
+# Google Cloud Build CI/CD pipeline for Vega API → Artifact Registry → Cloud Run
+# Usage (manual):
+#   gcloud builds submit --config=cloudbuild.yaml --substitutions=_REGION=asia-east1
+# Usage (GitHub trigger):
+#   Point the trigger at this file and configure ENCRYPTION_KEY & PGURL on the Cloud Run service.
+
+substitutions:
+  _REGION: asia-east1
+  _REPO: vega-api
+  _SERVICE: vega-api
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: Build
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    id: Push
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: Deploy
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+      - --port=8080
+      - --timeout=300
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+
+options:
+  logging: CLOUD_LOGGING_ONLY

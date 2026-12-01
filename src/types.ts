@@ -175,7 +175,7 @@ export interface Env {
 	PGURL?: string;
 	/** Optional: Postgres connection string alias (commonly injected by Neon/Vercel integrations). */
 	POSTGRES_URL?: string;
-	/** Optional: "vercel" or "cloudflare" — overrides automatic deployment detection. */
+	/** Optional: "vercel", "cloudflare", or "cloudrun" — overrides automatic deployment detection. */
 	DEPLOYMENT_PLATFORM?: string;
 }
 

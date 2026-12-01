@@ -1,0 +1,208 @@
+// cloudrun/server.ts
+// Google Cloud Run (Node.js) HTTP server entry — runs the shared Hono app
+// (src/app.ts) backed by Neon Postgres (api/neon.ts) and serves the static
+// SvelteKit admin UI from admin-ui/build/.
+
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Env } from '../src/types.js';
+import { app, prepareRuntime } from '../src/app.js';
+import { NeonDBClient } from '../api/neon.js';
+import {
+	executionCtxShim,
+	resolveDatabaseUrl,
+	toWebRequest,
+	writeResponseToNode,
+} from '../api/index.js';
+
+const MIME_TYPES: Record<string, string> = {
+	'.html': 'text/html; charset=utf-8',
+	'.js': 'application/javascript; charset=utf-8',
+	'.mjs': 'application/javascript; charset=utf-8',
+	'.css': 'text/css; charset=utf-8',
+	'.json': 'application/json; charset=utf-8',
+	'.svg': 'image/svg+xml',
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.webp': 'image/webp',
+	'.gif': 'image/gif',
+	'.ico': 'image/x-icon',
+	'.woff': 'font/woff',
+	'.woff2': 'font/woff2',
+	'.ttf': 'font/ttf',
+	'.txt': 'text/plain; charset=utf-8',
+	'.map': 'application/json; charset=utf-8',
+};
+
+function mimeTypeFor(filePath: string): string {
+	return MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+}
+
+function cacheControlFor(filePath: string, staticRoot: string): string {
+	const rel = path.relative(staticRoot, filePath).split(path.sep).join('/');
+	if (rel === 'index.html') return 'no-cache';
+	if (rel.startsWith('_app/immutable/')) return 'public, max-age=31536000, immutable';
+	return 'public, max-age=3600';
+}
+
+async function isRegularFile(filePath: string): Promise<boolean> {
+	try {
+		const s = await fs.stat(filePath);
+		return s.isFile();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Create a Cloudflare-ASSETS-compatible static file fetcher backed by disk
+ * (`admin-ui/build` by default) with SPA fallback to `index.html`.
+ */
+export function createStaticAssetsFetcher(staticDir: string): Env['ASSETS'] {
+	const staticRoot = path.resolve(staticDir);
+	const indexPath = path.join(staticRoot, 'index.html');
+
+	return {
+		async fetch(request: Request): Promise<Response> {
+			const method = request.method.toUpperCase();
+			if (method !== 'GET' && method !== 'HEAD') {
+				return new Response('Method Not Allowed', { status: 405 });
+			}
+
+			let pathname: string;
+			try {
+				pathname = decodeURIComponent(new URL(request.url).pathname);
+			} catch {
+				return new Response('Bad Request', { status: 400 });
+			}
+			if (pathname.includes('\0')) {
+				return new Response('Bad Request', { status: 400 });
+			}
+
+			const relPath = pathname.replace(/^\/+/, '');
+			const candidate = path.resolve(staticRoot, relPath);
+			if (candidate !== staticRoot && !candidate.startsWith(staticRoot + path.sep)) {
+				return new Response('Forbidden', { status: 403 });
+			}
+
+			let target: string | null = null;
+			if (relPath && (await isRegularFile(candidate))) {
+				target = candidate;
+			} else if (!relPath || !path.extname(relPath)) {
+				// Directory index or SPA client route → serve index.html
+				const dirIndex = path.join(candidate, 'index.html');
+				if (relPath && dirIndex.startsWith(staticRoot + path.sep) && (await isRegularFile(dirIndex))) {
+					target = dirIndex;
+				} else if (await isRegularFile(indexPath)) {
+					target = indexPath;
+				}
+			}
+
+			if (!target) {
+				return new Response('Not Found', { status: 404 });
+			}
+
+			const headers = new Headers({
+				'content-type': mimeTypeFor(target),
+				'cache-control': cacheControlFor(target, staticRoot),
+			});
+			if (method === 'HEAD') {
+				return new Response(null, { status: 200, headers });
+			}
+			const body = await fs.readFile(target);
+			return new Response(body, { status: 200, headers });
+		},
+	};
+}
+
+/** Build the runtime `Env` from Cloud Run environment variables. */
+export function buildCloudRunEnv(
+	processEnv: Record<string, string | undefined>,
+	staticDir = processEnv.STATIC_DIR || path.resolve(process.cwd(), 'admin-ui/build'),
+): Env {
+	const DATABASE_URL = resolveDatabaseUrl(processEnv);
+	if (!DATABASE_URL) {
+		throw new Error(
+			'No Postgres/Neon connection string configured. Set `PGURL` (or `DATABASE_URL` / `POSTGRES_URL`) ' +
+				'or libpq vars `PGHOST`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`.',
+		);
+	}
+
+	return {
+		DB: new NeonDBClient(DATABASE_URL),
+		ASSETS: createStaticAssetsFetcher(staticDir),
+		ENCRYPTION_KEY: processEnv.ENCRYPTION_KEY || undefined,
+		OPENAI_API_KEY: processEnv.OPENAI_API_KEY || undefined,
+		VEGA_GOOGLE_TOOL_MODE: processEnv.VEGA_GOOGLE_TOOL_MODE || undefined,
+		DATABASE_PROVIDER: 'neon',
+		DATABASE: 'postgres',
+		DATABASE_URL,
+		DEPLOYMENT_PLATFORM: processEnv.DEPLOYMENT_PLATFORM || 'cloudrun',
+	};
+}
+
+function resolvePort(rawPort: string | undefined): number {
+	const port = Number(rawPort || '8080');
+	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+		throw new Error(`Invalid PORT value: ${rawPort}`);
+	}
+	return port;
+}
+
+/** Start the Cloud Run HTTP server on `0.0.0.0:$PORT`. */
+export function startServer(): http.Server {
+	const processEnv = process.env as Record<string, string | undefined>;
+	const runtimeEnv = buildCloudRunEnv(processEnv);
+	const port = resolvePort(processEnv.PORT);
+
+	const server = http.createServer(async (req, res) => {
+		try {
+			await prepareRuntime(runtimeEnv);
+			const request = await toWebRequest(req);
+			const response = await app.fetch(request, runtimeEnv, executionCtxShim as never);
+			await writeResponseToNode(res, response);
+		} catch (err) {
+			console.error('Cloud Run handler error:', err);
+			const message = (err as Error)?.message || String(err);
+			const body = JSON.stringify({ error: { message: `Server error: ${message}` } });
+			if (!res.headersSent) {
+				res.statusCode = 500;
+				res.setHeader('content-type', 'application/json');
+			}
+			if (!res.writableEnded) res.end(body);
+		}
+	});
+
+	// Cloud Run allows long-running SSE requests (up to service --timeout).
+	server.requestTimeout = 0;
+	server.headersTimeout = 60_000;
+
+	server.listen(port, '0.0.0.0', () => {
+		console.log(`Vega API listening on http://0.0.0.0:${port}`);
+		// Warm up DB schema & circuit-breaker config asynchronously without delaying port readiness.
+		prepareRuntime(runtimeEnv).catch((err) => {
+			console.error('Warmup prepareRuntime error:', err);
+		});
+	});
+
+	const shutdown = (signal: string) => {
+		console.log(`Received ${signal}, shutting down gracefully...`);
+		server.close(() => process.exit(0));
+	};
+	process.on('SIGTERM', () => shutdown('SIGTERM'));
+	process.on('SIGINT', () => shutdown('SIGINT'));
+
+	return server;
+}
+
+function isMainModule(): boolean {
+	if (typeof process === 'undefined' || !process.argv[1]) return false;
+	return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+}
+
+if (isMainModule() && process.env.CLOUDRUN_NO_AUTOSTART !== '1') {
+	startServer();
+}

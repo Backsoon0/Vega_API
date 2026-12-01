@@ -115,7 +115,8 @@ async function toWebRequest(req: any): Promise<Request> {
 		if (v != null) headers.set(k, Array.isArray(v) ? v.join(', ') : String(v));
 	}
 	const host = headers.get('host') || 'localhost';
-	const url = `https://${host}${req.url || '/'}`;
+	const proto = headers.get('x-forwarded-proto') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+	const url = `${proto}://${host}${req.url || '/'}`;
 	const method = String(req.method || 'GET').toUpperCase();
 
 	const init: Record<string, unknown> = { method, headers };
@@ -130,12 +131,22 @@ async function toWebRequest(req: any): Promise<Request> {
 async function writeResponseToNode(res: any, response: Response): Promise<void> {
 	res.statusCode = response.status;
 	for (const [k, v] of response.headers) res.setHeader(k, v);
+	if (typeof res.flushHeaders === 'function') res.flushHeaders();
 	if (response.body) {
 		const reader = response.body.getReader();
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			res.write(value);
+		const onClose = () => {
+			reader.cancel().catch(() => undefined);
+		};
+		if (typeof res.on === 'function') res.on('close', onClose);
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				res.write(value);
+			}
+		} finally {
+			if (typeof res.off === 'function') res.off('close', onClose);
+			else if (typeof res.removeListener === 'function') res.removeListener('close', onClose);
 		}
 	}
 	res.end();
@@ -175,5 +186,5 @@ export default async function handler(req: any, res?: any): Promise<Response | v
 	}
 }
 
-// Re-export so tools / tests can inspect the entry without side effects.
-export { buildEnv, getEnv };
+// Re-export so tools, Cloud Run, and tests can reuse helpers without side effects.
+export { buildEnv, getEnv, resolveDatabaseUrl, toWebRequest, writeResponseToNode, executionCtxShim };
