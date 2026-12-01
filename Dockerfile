@@ -21,7 +21,7 @@ RUN pnpm run build:cloudrun
 FROM base AS prod-deps
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY admin-ui/package.json ./admin-ui/package.json
-RUN pnpm --filter vega-api install --prod --no-frozen-lockfile --config.node-linker=hoisted
+RUN printf "node-linker=hoisted\n" > .npmrc && pnpm --filter vega-api install --prod --no-frozen-lockfile
 
 FROM node:22-slim AS runner
 WORKDIR /app
