@@ -260,7 +260,7 @@
 	</div>
 {:else}
 	<!-- Overview stat cards -->
-	<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:16px">
+	<div class="rt-stats">
 		<div class="card card-pad rise" style="--d:40ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
 			<div style="font-size:11.5px;color:var(--muted)">模型</div>
 			<div class="kpi-val" style="font-size:21px">{routeStats?.overview.models ?? models.length}</div>
@@ -281,7 +281,7 @@
 			<div class="kpi-val" style="font-size:21px">{routeStats ? routeStats.overview.trackedRequests.toLocaleString() : "—"}</div>
 			<div style="font-size:10.5px;color:var(--muted)">最近 {periodHours}h</div>
 		</div>
-		<div class="card card-pad rise" style="--d:240ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+		<div class="card card-pad rise rt-stat-last" style="--d:240ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
 			<div style="font-size:11.5px;color:var(--muted)">平均时延</div>
 			<div class="kpi-val" style="font-size:21px">{formatLatency(routeStats?.overview.averageLatencyMs ?? null)}</div>
 			<div style="font-size:10.5px;color:var(--muted)">真实样本</div>
@@ -366,51 +366,59 @@
 					{@const isFailoverChain = model.routingMode === "failover" && model.failoverEnabled}
 					<div class="tree-model {modelExpanded ? 'open' : ''}">
 						<div
-							class="tree-row"
+							class="tree-row rt-model-row"
 							role="button"
 							tabindex="0"
 							aria-expanded={modelExpanded}
 							onclick={() => toggleModel(model.id)}
 							onkeydown={(e) => handleRowKeydown(e, model.id)}
 						>
-							{#if modelExpanded}
-								<ChevronDown class="chev" stroke-width={2} />
-							{:else}
-								<ChevronRight class="chev" stroke-width={2} />
-							{/if}
-							<span class="mono" style="font-weight:600;color:var(--fg);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{model.id}</span>
-							<button
-								type="button"
-								class="copy-btn {copiedId === model.id ? 'copied' : ''}"
-								title="复制模型名称"
-								aria-label="复制模型名称：{model.id}"
-								onclick={(e) => copyModelName(model.id, e)}
-							>
-								{#if copiedId === model.id}
-									<Check stroke-width={2.4} />
+							<div class="rt-model-main">
+								{#if modelExpanded}
+									<ChevronDown class="chev" stroke-width={2} />
 								{:else}
-									<Copy stroke-width={1.9} />
+									<ChevronRight class="chev" stroke-width={2} />
 								{/if}
-							</button>
-							<span class="chip {MODE_TAG[model.routingMode]}" style="margin-left:auto;flex-shrink:0">{MODE_LABELS[model.routingMode]}</span>
-							<span class="tag tag-muted" style="flex-shrink:0">{stats.total} upstream{stats.total === 1 ? "" : "s"}</span>
+								<span class="mono rt-model-id">{model.id}</span>
+								<button
+									type="button"
+									class="copy-btn {copiedId === model.id ? 'copied' : ''}"
+									title="复制模型名称"
+									aria-label="复制模型名称：{model.id}"
+									onclick={(e) => copyModelName(model.id, e)}
+								>
+									{#if copiedId === model.id}
+										<Check stroke-width={2.4} />
+									{:else}
+										<Copy stroke-width={1.9} />
+									{/if}
+								</button>
+							</div>
+							<div class="rt-model-badges">
+								<span class="chip {MODE_TAG[model.routingMode]}">{MODE_LABELS[model.routingMode]}</span>
+								<span class="tag tag-muted">{stats.total} upstream{stats.total === 1 ? "" : "s"}</span>
+							</div>
 						</div>
 						{#if modelExpanded}
 							<div class="tree-depth">
 								{#each model.providers as p, index (p.id)}
 									{@const health = providerHealth(p)}
 									{@const providerExpanded = expanded.providers.has(providerKey(model.id, p.id))}
-									<button type="button" class="tree-row" style="padding-left:22px;flex-wrap:wrap" aria-expanded={providerExpanded} onclick={() => toggleProvider(model.id, p.id)}>
-										<span class="mono" style="font-size:11px;color:var(--muted);width:18px;text-align:center">{index === 0 ? "P" : index + 1}</span>
-										<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:{HEALTH_DOT[health]};box-shadow:0 0 8px {HEALTH_DOT[health]}"></span>
-										<span style="color:var(--fg-2);font-size:13px">{p.name}</span>
-										<span class="tag {TYPE_TAG[p.type]}">{typeLabel(p.type)}</span>
-										<span class="tag tag-muted">{MATCHED_BY_LABELS[p.matchedBy]}</span>
-										<span class="mono" style="margin-left:auto;font-size:11px;color:{HEALTH_COLOR[health]}">{HEALTH_LABELS[health]}</span>
+									<button type="button" class="tree-row rt-prov-row" aria-expanded={providerExpanded} onclick={() => toggleProvider(model.id, p.id)}>
+										<div class="rt-prov-left">
+											<span class="mono" style="font-size:11px;color:var(--muted);width:18px;text-align:center;flex-shrink:0">{index === 0 ? "P" : index + 1}</span>
+											<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:{HEALTH_DOT[health]};box-shadow:0 0 8px {HEALTH_DOT[health]}"></span>
+											<span style="color:var(--fg-2);font-size:13px;word-break:break-word;text-align:left">{p.name}</span>
+										</div>
+										<div class="rt-prov-right">
+											<span class="tag {TYPE_TAG[p.type]}">{typeLabel(p.type)}</span>
+											<span class="tag tag-muted">{MATCHED_BY_LABELS[p.matchedBy]}</span>
+											<span class="mono" style="margin-left:auto;font-size:11px;color:{HEALTH_COLOR[health]}">{HEALTH_LABELS[health]}</span>
+										</div>
 									</button>
 									{#if providerExpanded}
-										<div style="margin-left:45px;margin-bottom:10px;margin-top:6px;padding:14px 16px;border-radius:12px;background:var(--surface-3);border:1px solid var(--b-sub)">
-											<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 24px;font-size:12px">
+										<div class="rt-prov-detail">
+											<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px 20px;font-size:12px">
 												<div><div style="color:var(--muted);margin-bottom:2px">Provider</div><div style="color:var(--primary);font-weight:500;word-break:break-all">{p.name}</div></div>
 												<div><div style="color:var(--muted);margin-bottom:2px">ID</div><div style="color:var(--fg-2);font-family:var(--font-mono);word-break:break-all">{p.id}</div></div>
 												<div><div style="color:var(--muted);margin-bottom:2px">Type</div><div style="color:var(--fg-2);font-family:var(--font-mono);text-transform:uppercase">{p.type}</div></div>
@@ -431,3 +439,117 @@
 		</div>
 	</div>
 {/if}
+
+<style>
+	.rt-stats {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 12px;
+		margin-bottom: 16px;
+	}
+	.rt-stat-last {
+		grid-column: span 2;
+	}
+	@media (min-width: 720px) {
+		.rt-stats {
+			grid-template-columns: repeat(5, minmax(0, 1fr));
+			gap: 14px;
+		}
+		.rt-stat-last {
+			grid-column: span 1;
+		}
+	}
+	.rt-model-row {
+		flex-wrap: wrap;
+		align-items: flex-start;
+		gap: 8px 10px;
+		padding: 12px 14px;
+	}
+	.rt-model-main {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex: 1 1 100%;
+		min-width: 0;
+	}
+	.rt-model-id {
+		font-weight: 600;
+		color: var(--fg);
+		font-size: 13px;
+		word-break: break-all;
+		min-width: 0;
+		flex: 1;
+	}
+	.rt-model-badges {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding-left: 24px;
+	}
+	.rt-prov-row {
+		padding: 10px 14px;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.rt-prov-left {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex: 1 1 100%;
+		min-width: 0;
+	}
+	.rt-prov-right {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px;
+		flex: 1 1 100%;
+		padding-left: 26px;
+	}
+	.rt-prov-detail {
+		margin: 4px 10px 10px 14px;
+		padding: 12px 14px;
+		border-radius: 12px;
+		background: var(--surface-3);
+		border: 1px solid var(--b-sub);
+	}
+	@media (min-width: 640px) {
+		.rt-model-row {
+			flex-wrap: nowrap;
+			align-items: center;
+			padding: 11px 16px;
+		}
+		.rt-model-main {
+			flex: 1;
+		}
+		.rt-model-id {
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+			word-break: normal;
+			flex: 0 1 auto;
+		}
+		.rt-model-badges {
+			margin-left: auto;
+			padding-left: 0;
+			flex-shrink: 0;
+		}
+		.rt-prov-row {
+			padding: 11px 16px 11px 22px;
+			flex-wrap: nowrap;
+		}
+		.rt-prov-left {
+			flex: 0 1 auto;
+		}
+		.rt-prov-right {
+			flex: 1;
+			padding-left: 0;
+			flex-wrap: nowrap;
+		}
+		.rt-prov-detail {
+			margin: 6px 14px 10px 45px;
+			padding: 14px 16px;
+		}
+	}
+</style>

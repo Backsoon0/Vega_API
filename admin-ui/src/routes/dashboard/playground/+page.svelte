@@ -413,7 +413,9 @@
 	function adjustHeight(el: HTMLTextAreaElement | undefined) {
 		if (!el) return;
 		el.style.height = "auto";
-		el.style.height = Math.min(el.scrollHeight, 150) + "px";
+		const next = Math.min(el.scrollHeight, 150);
+		el.style.height = next + "px";
+		el.style.overflowY = el.scrollHeight > 150 ? "auto" : "hidden";
 	}
 
 	function formatTokens(n: number): string {
@@ -629,47 +631,75 @@
 		<div class="chat-main">
 			<!-- Unified Top Toolbar -->
 			<div class="chat-hd">
-				<div class="row" style="min-width:0;flex:1;gap:8px">
+				<div class="row pg-hd-left">
+					<!-- Mobile trigger: combines drawer button + active model into one clean pill -->
 					<button
 						type="button"
-						class="btn btn-ghost btn-sm pg-mobile-menu"
+						class="pg-mobile-trigger"
 						onclick={() => (mobilePanelOpen = true)}
+						aria-label="打开模型选择列表"
 					>
-						<Menu class="w-4 h-4" stroke-width={1.8} />
-						模型
-					</button>
-
-					{#if selectedModel && selectedProvider}
-						<div class="pg-active-model">
+						<Menu class="w-4 h-4" style="color:var(--cta);flex-shrink:0" stroke-width={1.9} />
+						{#if selectedModel && selectedProvider}
 							<span
 								class="pg-active-dot"
 								style="background:{selectedProvider.enabled ? 'var(--success)' : 'var(--warning)'}"
 							></span>
-							<span class="pg-active-prov">{selectedProvider.name}</span>
-							<span class="tag {typeTag[selectedProvider.type]} pg-active-tag">{typeLabels[selectedProvider.type]}</span>
-							<span class="mono pg-active-id" title={selectedModel}>{selectedModel}</span>
-							<button
-								type="button"
-								class="pg-copy-id {copiedModel ? 'copied' : ''}"
-								onclick={copyModelId}
-								title="复制模型 ID"
-								aria-label="复制当前模型 ID"
-							>
-								{#if copiedModel}
-									<Check class="w-3.5 h-3.5" stroke-width={2.2} />
-								{:else}
-									<Copy class="w-3.5 h-3.5" stroke-width={1.8} />
-								{/if}
-							</button>
-						</div>
-					{:else}
-						<span style="font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-							请从左侧选择一个提供商与模型
-						</span>
+							<span class="mono pg-mobile-model">{selectedModel}</span>
+						{:else}
+							<span style="font-size:12.5px;color:var(--fg-2);white-space:nowrap">选择模型</span>
+						{/if}
+					</button>
+					{#if selectedModel && selectedProvider}
+						<button
+							type="button"
+							class="pg-copy-id pg-mobile-copy {copiedModel ? 'copied' : ''}"
+							onclick={copyModelId}
+							title="复制模型 ID"
+							aria-label="复制当前模型 ID"
+						>
+							{#if copiedModel}
+								<Check class="w-3.5 h-3.5" stroke-width={2.2} />
+							{:else}
+								<Copy class="w-3.5 h-3.5" stroke-width={1.8} />
+							{/if}
+						</button>
 					{/if}
+
+					<!-- Desktop active model pill -->
+					<div class="pg-desktop-model">
+						{#if selectedModel && selectedProvider}
+							<div class="pg-active-model">
+								<span
+									class="pg-active-dot"
+									style="background:{selectedProvider.enabled ? 'var(--success)' : 'var(--warning)'}"
+								></span>
+								<span class="pg-active-prov">{selectedProvider.name}</span>
+								<span class="tag {typeTag[selectedProvider.type]} pg-active-tag">{typeLabels[selectedProvider.type]}</span>
+								<span class="mono pg-active-id" title={selectedModel}>{selectedModel}</span>
+								<button
+									type="button"
+									class="pg-copy-id {copiedModel ? 'copied' : ''}"
+									onclick={copyModelId}
+									title="复制模型 ID"
+									aria-label="复制当前模型 ID"
+								>
+									{#if copiedModel}
+										<Check class="w-3.5 h-3.5" stroke-width={2.2} />
+									{:else}
+										<Copy class="w-3.5 h-3.5" stroke-width={1.8} />
+									{/if}
+								</button>
+							</div>
+						{:else}
+							<span style="font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+								请从左侧选择一个提供商与模型
+							</span>
+						{/if}
+					</div>
 				</div>
 
-				<div class="row" style="flex-shrink:0;gap:8px">
+				<div class="row pg-hd-right">
 					<button
 						type="button"
 						class="btn btn-ghost btn-sm {showSystemPrompt ? 'pg-btn-active' : ''}"
@@ -779,7 +809,7 @@
 							{#if selectedModel && selectedProvider}
 								当前通过 <span class="secondary">{selectedProvider.name}</span> 直连调试（不计入配额与用量报表）。点击下方预设可快速发起测试：
 							{:else}
-								在左侧选择一个提供商并点选模型（或输入自定义别名），即可开始流式或单次响应测试。
+								选择提供商与模型（或输入自定义别名），即可开始流式或单次响应测试。
 							{/if}
 						</div>
 
@@ -949,7 +979,8 @@
 							onkeydown={handleKeydown}
 							oninput={() => adjustHeight(inputEl)}
 							rows="1"
-							placeholder={selectedModel ? `向 ${selectedModel} 发送测试消息…` : "请先选择模型后再输入消息…"}
+							style="overflow-y:hidden"
+							placeholder={selectedModel ? "输入测试消息…" : "请先选择模型…"}
 							disabled={!selectedModel}
 						></textarea>
 						{#if streaming}
@@ -972,9 +1003,9 @@
 						{/if}
 					</div>
 				</div>
-				<div class="between" style="margin-top:8px;font-family:var(--font-mono);font-size:11px;color:var(--muted)">
-					<span>Enter 发送 · Shift+Enter 换行</span>
-					<span class="row" style="gap:10px">
+				<div class="between pg-composer-foot">
+					<span class="pg-key-hint">Enter 发送 · Shift+Enter 换行</span>
+					<span class="row pg-composer-meta">
 						<span>{streamMode ? "流式输出" : "非流式单次"}</span>
 						{#if hasSystemPrompt}
 							<span style="color:var(--accent)">● System</span>
@@ -989,7 +1020,7 @@
 	{#if mobilePanelOpen}
 		<div
 			class="scrim on"
-			style="display:block"
+			style="display:block;z-index:55"
 			onclick={() => (mobilePanelOpen = false)}
 			role="presentation"
 			aria-label="关闭模型列表"
@@ -1009,28 +1040,93 @@
 	.pg-mobile-close {
 		display: none;
 	}
-	.pg-mobile-menu {
+	.pg-hd-left {
+		min-width: 0;
+		flex: 1;
+		gap: 6px;
+	}
+	.pg-hd-right {
+		flex-shrink: 0;
+		gap: 6px;
+	}
+	.pg-mobile-trigger,
+	.pg-mobile-copy {
 		display: none;
+	}
+	.pg-desktop-model {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		flex: 1;
 	}
 	.pg-empty-mobile-cta {
 		display: none;
-		margin-top: 14px;
+		margin-top: 12px;
+	}
+	.pg-composer-foot {
+		margin-top: 8px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--muted);
+	}
+	.pg-composer-meta {
+		gap: 10px;
 	}
 	@media (max-width: 819px) {
 		.pg-mobile-close {
 			display: grid;
 		}
-		.pg-mobile-menu {
+		.pg-mobile-trigger {
 			display: inline-flex;
+			align-items: center;
+			gap: 7px;
+			min-width: 0;
+			max-width: 100%;
+			padding: 5px 10px;
+			border-radius: var(--r-sm);
+			background: var(--input);
+			border: 1px solid var(--b-def);
+		}
+		.pg-mobile-model {
+			font-size: 12px;
+			font-weight: 600;
+			color: var(--fg);
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+			min-width: 0;
+		}
+		.pg-mobile-copy {
+			display: grid;
+		}
+		.pg-desktop-model {
+			display: none;
 		}
 		.pg-empty-mobile-cta {
 			display: flex;
 			justify-content: center;
 		}
 	}
-	@media (max-width: 560px) {
-		.pg-hide-xs {
+	@media (max-width: 639px) {
+		.pg-hide-xs,
+		.pg-key-hint {
 			display: none;
+		}
+		.pg-composer-foot {
+			justify-content: flex-end;
+		}
+		#chatEmpty {
+			padding: 16px 8px;
+		}
+		.pg-starters {
+			gap: 8px;
+			margin-top: 14px;
+		}
+		.pg-starter-btn {
+			padding: 10px 12px;
+		}
+		.pg-starter-desc {
+			-webkit-line-clamp: 1;
 		}
 		.pg-active-prov,
 		.pg-active-tag {
