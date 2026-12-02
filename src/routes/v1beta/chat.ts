@@ -20,6 +20,7 @@ import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as r
 import { toJsonErrorBody } from '../../upstream-errors.js';
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
 import { getClientIp } from '../../request-util.js';
+import { handleV1BetaEmbed } from './embeddings.js';
 
 export const v1betaChatRoutes = new Hono<{ Bindings: Env }>();
 
@@ -1029,9 +1030,13 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 		action = 'generateContent';
 	}
 
+	if (action === 'embedContent' || action === 'batchEmbedContents') {
+		return handleV1BetaEmbed(c, modelId, action);
+	}
+
 	if (action !== 'generateContent' && action !== 'streamGenerateContent') {
 		return c.json(
-			{ error: { message: `Unknown action: ${action}. Expected :generateContent or :streamGenerateContent`, code: 400 } },
+			{ error: { message: `Unknown action: ${action}. Expected :generateContent, :streamGenerateContent, :embedContent, or :batchEmbedContents`, code: 400 } },
 			400,
 		);
 	}

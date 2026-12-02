@@ -70,8 +70,8 @@ export async function fetchModelList(
 	return items
 		.filter((m) => {
 			const methods = m.supportedGenerationMethods as string[] | undefined;
-			// Keep models that support generateContent, or models without the field (backward compat)
-			if (Array.isArray(methods) && !methods.includes('generateContent')) return false;
+			// Keep models that support generateContent or embedContent, or models without the field (backward compat)
+			if (Array.isArray(methods) && !methods.includes('generateContent') && !methods.includes('embedContent')) return false;
 			return true;
 		})
 		.map((m) => ({

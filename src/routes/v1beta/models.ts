@@ -31,7 +31,7 @@ function toGeminiModel(m: { id: string }) {
 		temperature: { minTemperature: 0.0, maxTemperature: 2.0, defaultTemperature: 1.0 },
 		topP: { defaultTopP: 0.95, maxTopP: 1.0 },
 		topK: { defaultTopK: 40 },
-		supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens'],
+		supportedGenerationMethods: ['generateContent', 'streamGenerateContent', 'countTokens', 'embedContent', 'batchEmbedContents'],
 	};
 }
 
