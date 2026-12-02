@@ -110,6 +110,20 @@ export interface FilterOptions {
 	query: string;
 	status: StatusFilter;
 	mode: ModeFilter;
+	provider?: string;
+}
+
+/** Collect unique providers across all topology models, sorted by display name. */
+export function collectProviders(models: RouteTopologyModel[]): Array<{ id: string; name: string }> {
+	const map = new Map<string, string>();
+	for (const m of models) {
+		for (const p of m.providers) {
+			if (!map.has(p.id)) map.set(p.id, p.name);
+		}
+	}
+	return [...map.entries()]
+		.map(([id, name]) => ({ id, name }))
+		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function matchesStatus(p: RouteTopologyProvider, status: StatusFilter): boolean {
@@ -129,8 +143,8 @@ export function matchesSearch(model: RouteTopologyModel, query: string): boolean
 
 /**
  * Apply search + filters to a full topology model list.
- * Status filter narrows the providers INSIDE a model, then drops models that
- * ended up with no providers. Mode filter drops models by routing mode.
+ * Provider/status filters narrow the providers INSIDE a model, then drop models
+ * that ended up with no providers. Mode filter drops models by routing mode.
  * Always returns a NEW array (never mutates input).
  */
 export function filterModels(
@@ -138,15 +152,18 @@ export function filterModels(
 	opts: FilterOptions,
 ): RouteTopologyModel[] {
 	const q = opts.query.trim().toLowerCase();
+	const providerId = opts.provider && opts.provider !== 'all' ? opts.provider : '';
 	const out: RouteTopologyModel[] = [];
 	for (const m of models) {
 		if (opts.mode !== 'all' && m.routingMode !== opts.mode) continue;
 		if (q && !matchesSearch(m, q)) continue;
-		if (opts.status === 'all') {
+		if (opts.status === 'all' && !providerId) {
 			out.push(m);
 			continue;
 		}
-		const filtered = m.providers.filter((p) => matchesStatus(p, opts.status));
+		const filtered = m.providers.filter(
+			(p) => (!providerId || p.id === providerId) && matchesStatus(p, opts.status),
+		);
 		if (filtered.length === 0) continue;
 		out.push({ ...m, providers: filtered });
 	}

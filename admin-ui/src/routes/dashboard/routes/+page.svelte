@@ -6,6 +6,7 @@
 		expandAll,
 		collapseAll,
 		filterModels,
+		collectProviders,
 		modelStats,
 		providerHealth,
 		toggleSetKey,
@@ -38,6 +39,7 @@
 	let statsInitialized = false;
 
 	let query = $state("");
+	let providerFilter = $state<string>("all");
 	let statusFilter = $state<StatusFilter>("all");
 	let modeFilter = $state<ModeFilter>("all");
 	let expanded = $state<TreeState>(emptyTreeState());
@@ -121,7 +123,7 @@
 		if (hours) loadStats();
 	});
 
-	const filtered = $derived(filterModels(models, { query, status: statusFilter, mode: modeFilter }));
+	const filtered = $derived(filterModels(models, { query, status: statusFilter, mode: modeFilter, provider: providerFilter }));
 	const barProviders = $derived(
 		[...(routeStats?.providers || [])]
 			.filter((provider) => Number.isFinite(provider.requestCount) && provider.requestCount >= 0)
@@ -217,6 +219,10 @@
 		{ value: 72, label: "最近 3 天" },
 		{ value: 168, label: "最近 7 天" },
 	];
+	const providerOptions = $derived([
+		{ value: "all", label: "全部提供商" },
+		...collectProviders(models).map((p) => ({ value: p.id, label: p.name })),
+	]);
 	const statusOptions = [
 		{ value: "all", label: "全部状态" },
 		{ value: "healthy", label: "Healthy" },
@@ -336,9 +342,10 @@
 			<input placeholder="搜索模型 ID / Provider 名称..." bind:value={query} />
 		</div>
 		<div class="flex flex-wrap items-center gap-2.5">
+			<CustomSelect options={providerOptions} bind:value={providerFilter} onchange={() => {}} />
 			<CustomSelect options={statusOptions} bind:value={statusFilter} onchange={() => {}} />
 			<CustomSelect options={modeOptions} bind:value={modeFilter} onchange={() => {}} />
-			<button class="btn btn-ghost" style="height:41px;padding-inline:14px" onclick={() => { query = ""; statusFilter = "all"; modeFilter = "all"; }}>清除</button>
+			<button class="btn btn-ghost" style="height:41px;padding-inline:14px" onclick={() => { query = ""; providerFilter = "all"; statusFilter = "all"; modeFilter = "all"; }}>清除</button>
 		</div>
 	</div>
 

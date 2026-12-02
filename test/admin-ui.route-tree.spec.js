@@ -13,6 +13,7 @@ import {
 	expandAll,
 	collapseAll,
 	filterModels,
+	collectProviders,
 	matchesSearch,
 	MODE_LABELS,
 } from "../admin-ui/src/lib/route-topology";
@@ -163,6 +164,29 @@ describe("filterModels", () => {
 		const models = fixture();
 		filterModels(models, { query: "", status: "open", mode: "all" });
 		expect(models[0].providers).toHaveLength(3); // original intact
+	});
+
+	it("provider filter narrows providers inside each model and drops non-matching models", () => {
+		const r = filterModels(fixture(), { query: "", status: "all", mode: "all", provider: "openrouter" });
+		expect(r.map((m) => m.id)).toEqual(["gpt-4o"]);
+		expect(r[0].providers.map((p) => p.id)).toEqual(["openrouter"]);
+	});
+
+	it("provider filter combines with status filter", () => {
+		const r = filterModels(fixture(), { query: "", status: "healthy", mode: "all", provider: "openrouter" });
+		expect(r).toEqual([]);
+	});
+});
+
+describe("collectProviders", () => {
+	it("collects unique providers sorted by name", () => {
+		const list = collectProviders(fixture());
+		expect(list.map((p) => p.id)).toEqual([
+			"anthropic-main",
+			"backup-api",
+			"openai-main",
+			"openrouter",
+		]);
 	});
 });
 
