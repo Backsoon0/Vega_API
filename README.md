@@ -1,6 +1,6 @@
 # Vega API
 
-基于 Hono + TypeScript 的**多接口 AI API 网关**，以 Vercel AI SDK 为核心（部分流量走上游直连以降低 CPU），同时提供 OpenAI (`/v1/*`)、Google Gemini (`/v1beta/*`)、Anthropic Messages (`/anthropic/*`) 三种原生 API 接口。同一套应用既可部署在 **Cloudflare Workers**（数据库 **D1**），也可部署在 **Vercel**（数据库 **Neon PostgreSQL**），通过环境变量自动切换。管理面板使用 SvelteKit + Tailwind CSS v4 构建。
+基于 Hono + TypeScript 的**多接口 AI API 网关**，以 Vercel AI SDK 为核心（部分流量走上游直连以降低 CPU），同时提供 OpenAI (`/v1/*`)、Google Gemini (`/v1beta/*`)、Anthropic Messages (`/anthropic/*`) 三种原生 API 接口。同一套应用可部署在 **Cloudflare Workers**（数据库 **D1**）、**Vercel**（数据库 **Neon PostgreSQL**）或 **Google Cloud Run**（Node 容器 + **Neon PostgreSQL**），通过环境变量自动切换。管理面板使用 SvelteKit + Tailwind CSS v4 构建。
 
 ## 目录
 
@@ -24,6 +24,7 @@
 - [部署](#部署)
   - [部署到 Cloudflare Workers（D1）](#部署到-cloudflare-workersd1)
   - [部署到 Vercel（Neon）](#部署到-vercelneon)
+  - [部署到 Google Cloud Run（Cloud Build + Neon）](#部署到-google-cloud-runcloud-build--neon)
 - [安全设计](#安全设计)
 - [D1 数据结构](#d1-数据结构)
 - [开发](#开发)
@@ -33,7 +34,7 @@
 
 ## 特性
 
-- **三接口并行** — 同一后端应用同时提供 OpenAI、Gemini、Anthropic 三种标准 API（Cloudflare / Vercel 双平台一键部署）
+- **三接口并行** — 同一后端应用同时提供 OpenAI、Gemini、Anthropic 三种标准 API（Cloudflare / Vercel / Google Cloud Run 三平台部署）
 - **AI SDK + 直连混合驱动** — 基于 Vercel AI SDK v7 (`streamText`/`generateText`) 处理 Anthropic、Google/Vertex 工具回放与模型调试；OpenAI 兼容及 Google 无工具调用走上游直连（SSE 透传），兼顾正确性与低 CPU 消耗
 - **全 Provider 互通** — 任一 provider 均可通过任一接口访问（如 OpenAI-format 请求路由到 Anthropic，Gemini-format 请求路由到 OpenAI）
 - **4 种 Provider** — 支持 OpenAI、Google AI Studio、Vertex AI (JWT/API Key)、Anthropic
@@ -59,11 +60,11 @@
 |----|------|
 | 框架 | Hono (TypeScript) |
 | AI 后端 | Vercel AI SDK v7 (`ai` + `@ai-sdk/google` + `@ai-sdk/anthropic`) + 上游兼容直连（SSE 透传） |
-| 数据库 | Cloudflare D1 / Vercel Neon (PostgreSQL) |
+| 数据库 | Cloudflare D1 / Neon (PostgreSQL) |
 | 前端 | SvelteKit + Tailwind CSS v4 + Lucide Icons (Code Dark 主题) + marked/katex + Apache ECharts（用量报表图表，按需引入 tree-shaking） |
 | 加密 | Web Crypto API (AES-256-GCM、SHA-256) |
 | 测试 | Vitest + @cloudflare/vitest-pool-workers |
-| 部署 | Cloudflare: Wrangler + Workers Static Assets + GitHub Actions；Vercel: Node Serverless (`api/index.ts`) + Neon |
+| 部署 | Cloudflare: Wrangler + Workers Static Assets + GitHub Actions；Vercel: Node Serverless (`api/index.ts`) + Neon；Google Cloud Run: Node 容器 (`cloudrun/server.ts` + `Dockerfile`) + Cloud Build + Neon |
 
 ## 架构
 
@@ -72,7 +73,7 @@
       │
       ▼
 ┌──────────────────────────────────────────────────────────────┐
-│       Vega API 网关 (Hono) — Cloudflare Worker / Vercel       │
+│  Vega API 网关 (Hono) — Cloudflare Worker / Vercel / Cloud Run│
 │                                                               │
 │  SvelteKit SPA → /                                           │
 │  OpenAI 兼容    → /v1/chat/completions, /v1/models           │
@@ -98,7 +99,7 @@
 
 **混合路由**：`openai` 类型与 Google/Vertex 无工具调用走**上游兼容直连**（直接转发上游 OpenAI 兼容端点的 SSE，CPU 最低）；Anthropic、Google/Vertex **工具回放**（`VEGA_GOOGLE_TOOL_MODE=ai-sdk`，保证 Gemini 3 `thought_signature` 正确）与面板**模型调试**走 AI SDK 的 `streamText`/`generateText`，格式转换由 AI SDK 自动处理（详见下方 `VEGA_GOOGLE_TOOL_MODE`）。
 
-> **双平台可移植**：上面的 Worker 与 `src/app.ts` 是同一份 Hono 应用。Cloudflare 入口为 `src/index.ts`（数据库走 D1 绑定 `DB`）；Vercel 入口为 `api/index.ts`（数据库走 `@neondatabase/serverless` 包装的 Neon，SQL 自动从 SQLite 译为 PostgreSQL）。管理面板「设置 → 部署与数据库」会显示当前部署平台与数据库引擎。
+> **多平台可移植**：上面的服务均复用同一份 `src/app.ts` Hono 应用。Cloudflare 入口为 `src/index.ts`（数据库走 D1 绑定 `DB`）；Vercel 入口为 `api/index.ts`；Google Cloud Run 入口为 `cloudrun/server.ts`（Node HTTP 服务监听 `0.0.0.0:$PORT` 并托管 `admin-ui/build/` 静态资源）。Vercel 与 Cloud Run 均通过 `@neondatabase/serverless` 连接 Neon，SQL 自动从 SQLite 译为 PostgreSQL。管理面板「设置 → 部署与数据库」会显示当前部署平台与数据库引擎。
 
 ## 支持的 Provider
 
@@ -242,17 +243,17 @@ curl https://your-worker.workers.dev/anthropic/v1/messages \
 
 | 变量 | 用途 | 平台 |
 |------|------|------|
-| `ENCRYPTION_KEY` | AES-256-GCM 密钥（`openssl rand -hex 32`），**两个平台必须一致** | 必填（两个平台） |
+| `ENCRYPTION_KEY` | AES-256-GCM 密钥（`openssl rand -hex 32`），**跨平台共用数据库时必须一致** | 必填（所有平台） |
 | `DATABASE` | 引擎选择器（Waline 风格）：`postgres`/`neon`/`pg` → Neon，`d1`/`sqlite` → D1 | 可选 |
-| `PGURL` | Postgres/Neon 连接串（Waline 风格）；`DATABASE_URL`/`POSTGRES_URL` 亦可用 | **Vercel 必填之一** |
+| `PGURL` | Postgres/Neon 连接串（格式 `postgresql://user:pass@host/db?sslmode=require`）；`DATABASE_URL`/`POSTGRES_URL` 亦可用 | **Vercel / Cloud Run 必填之一** |
 | `DATABASE_PROVIDER` | `neon` / `d1`（`DATABASE` 的别名） | 可选 |
-| `DEPLOYMENT_PLATFORM` | `vercel` / `cloudflare` 显式指定部署平台 | 可选 |
+| `DEPLOYMENT_PLATFORM` | `vercel` / `cloudflare` / `cloudrun` 显式指定部署平台 | 可选 |
 | `OPENAI_API_KEY` | 兜底客户端 API Key | 可选 |
 | `VEGA_GOOGLE_TOOL_MODE` | Google/Vertex 工具调用路由（见下） | 可选 |
 
-> Vercel 也可使用 libpq 拆分变量 `PGHOST` / `PGDATABASE` / `PGUSER` / `PGPASSWORD` / `PGPORT` 连接 Neon（Waline 支持两种方式）。
+> Vercel / Cloud Run 也可使用 libpq 拆分变量 `PGHOST` / `PGDATABASE` / `PGUSER` / `PGPASSWORD` / `PGPORT` 连接 Neon（Waline 支持两种方式）。
 
-以下为可选的运行时环境变量，均通过 `wrangler.jsonc` 的 `vars`、Cloudflare 控制台（Worker → Settings → Variables）、Vercel 控制台（Project → Settings → Environment Variables）或本地 `.dev.vars` 设置。
+以下为可选的运行时环境变量，均通过 `wrangler.jsonc` 的 `vars`、Cloudflare 控制台（Worker → Settings → Variables）、Vercel 控制台（Project → Settings → Environment Variables）、Google Cloud Run（环境变量 / Secret Manager）或本地 `.dev.vars` 设置。
 
 ### `VEGA_GOOGLE_TOOL_MODE` — Google/Vertex 工具调用路由
 
@@ -393,23 +394,25 @@ response = client.messages.create(
 
 ## 部署
 
-> 同一套代码可部署到两个平台，互不影响：
+> 同一套代码可部署到三个平台，互不影响：
 >
 > | 平台 | 运行环境 | 数据库 | 入口 |
 > |------|----------|--------|------|
 > | **Cloudflare Workers** | Worker (`wrangler`) | **D1** (`binding: DB`) | `src/index.ts` |
 > | **Vercel** | Node Serverless (`@vercel/node` runtime) | **Neon** (PostgreSQL) | `api/index.ts` |
+> | **Google Cloud Run** | Node 容器 (`Dockerfile`) | **Neon** (PostgreSQL) | `cloudrun/server.ts` |
 >
 > - 数据库引擎自动选择：设置了 `PGURL` / `DATABASE_URL` / `POSTGRES_URL`（或 libpq `PG*`）→ **Neon**，否则 → **D1**；也可用 `DATABASE`（或 `DATABASE_PROVIDER`）显式指定（`postgres`/`neon`/`pg` → Neon，`d1`/`sqlite` → D1）。命名参考 [Waline 数据库规范](https://waline.js.org/guide/database.html)。
-> - 部署平台自动识别（也可用 `DEPLOYMENT_PLATFORM=vercel|cloudflare` 覆盖）。
+> - 部署平台自动识别（Cloud Run 自动检测 `K_SERVICE`，Vercel 自动检测 `VERCEL`，也可用 `DEPLOYMENT_PLATFORM=vercel|cloudflare|cloudrun` 覆盖）。
 > - 管理面板「设置 → 部署与数据库」会显示当前部署平台与数据库（含 Neon 主机名）。
 > - 详细说明见 [DEPLOYMENT.md](./DEPLOYMENT.md)。
 
 ### 前提条件
 
-- [Cloudflare 账号](https://dash.cloudflare.com/)（含 D1 权限）
+- [Cloudflare 账号](https://dash.cloudflare.com/)（含 D1 权限，部署到 Cloudflare 时需要）
 - [Vercel 账号](https://vercel.com/)（部署到 Vercel 时需要）
-- [Node.js](https://nodejs.org/) 20+（Wrangler 4 / Vercel Node runtime 均要求 20+）
+- [Google Cloud 账号](https://console.cloud.google.com/) + [Neon 账号](https://neon.tech/)（部署到 Cloud Run 时需要，启用 Cloud Run / Cloud Build / Artifact Registry API）
+- [Node.js](https://nodejs.org/) 20+（Wrangler 4 / Vercel / Cloud Run 容器使用 Node 22）
 
 ### 部署到 Cloudflare Workers（D1）
 
@@ -501,7 +504,42 @@ npm run deploy
 - 首次冷启动会自动创建/补齐表结构（Neon 用 Postgres `IF NOT EXISTS`;D1 用 `CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info()` 检查后再 ALTER 补列），**双平台均无需手动迁移**。
 - 管理面板「设置 → 部署与数据库」显示 `Vercel Serverless (Node)` / `Neon Postgres` + Neon 主机名。
 
-> 同一仓库可同时保持两套部署：Cloudflare 用 `src/index.ts`（D1），Vercel 用 `api/index.ts`（Neon），互不影响。
+> 同一仓库可同时保持多套部署：Cloudflare 用 `src/index.ts`（D1），Vercel 用 `api/index.ts`（Neon），Google Cloud Run 用 `cloudrun/server.ts`（Neon），互不影响。
+
+### 部署到 Google Cloud Run（Cloud Build + Neon）
+
+`cloudrun/server.ts` 将同一份 Hono 应用以标准 Node HTTP 服务运行（监听 `0.0.0.0:$PORT`，默认 `8080`），同时托管 `admin-ui/build/` 静态管理面板，并通过 `api/neon.ts` 连接免费套餐即可使用的 **Neon Postgres**。
+
+#### 方式一：命令行一键源码部署（自动调用 Cloud Build）
+
+```bash
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+
+gcloud run deploy vega-api \
+  --source . \
+  --region asia-east1 \
+  --allow-unauthenticated \
+  --timeout 300 \
+  --set-env-vars "DATABASE=postgres,PGURL=postgresql://user:pass@ep-xxx.aws.neon.tech/neondb?sslmode=require,ENCRYPTION_KEY=你的64位hex密钥"
+```
+
+> **注意**：
+> - `PGURL` 必须是纯 `postgresql://...`（或 `postgres://...`）连接串，不要包含 `psql` 命令前缀、引号或多余换行。
+> - 生产环境建议将 `PGURL` 和 `ENCRYPTION_KEY` 存入 **Secret Manager** 后通过 `--set-secrets` 注入。
+
+#### 方式二：Cloud Build 持续部署 / `cloudbuild.yaml`
+
+1. 若在 Cloud Run 控制台向导绑定 GitHub 仓库持续部署，**注意本仓库默认分支是 `master`**，请将触发器分支模式设为 **`^master$`**（而非控制台默认的 `^main$`）。
+2. 若使用仓库内置的 `cloudbuild.yaml`：
+   - 提前创建 Artifact Registry Docker 仓库并授予 Cloud Build 服务账号 `roles/run.builder`（或 `roles/run.admin` + `roles/iam.serviceAccountUser`）与 `roles/artifactregistry.writer`：
+     ```bash
+     gcloud artifacts repositories create vega-api --repository-format=docker --location=asia-east1
+     ```
+   - 在 Cloud Run 服务中配置好 `PGURL` 与 `ENCRYPTION_KEY`（环境变量或 Secret Manager），后续每次触发 `cloudbuild.yaml` 会自动构建镜像、推送至 Artifact Registry 并更新 Cloud Run 服务（同时保留已有环境变量配置）。
+
+部署后：
+- 管理面板：`https://<你的-run-app-域名>/`，健康检查：`https://<你的-run-app-域名>/health`。
+- 管理面板「设置 → 部署与数据库」显示 `Google Cloud Run (Node)` / `Neon Postgres` + Neon 主机名。
 
 ## 安全设计
 
@@ -529,7 +567,7 @@ vega-api-db
 └── rate_limits    — 登录限流数据
 ```
 
-> 部署到 **Vercel/Neon** 时使用**相同的数据结构**，但底层是 PostgreSQL（`id` 用 `SERIAL` 等价于 D1 的 `AUTOINCREMENT`）。**两个平台都会在首次冷启动时自动建表并补齐缺失的列**：Neon 用 `IF NOT EXISTS`，D1 用 `CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info()` 检查后再 ALTER，均无需手动迁移。
+> 部署到 **Vercel / Cloud Run（Neon）** 时使用**相同的数据结构**，但底层是 PostgreSQL（`id` 用 `SERIAL` 等价于 D1 的 `AUTOINCREMENT`）。**所有平台都会在首次冷启动时自动建表并补齐缺失的列**：Neon 用 `IF NOT EXISTS`，D1 用 `CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info()` 检查后再 ALTER，均无需手动迁移。
 
 ## 开发
 
@@ -539,6 +577,8 @@ npm run dev                  # Worker 开发服务器
 npm run dev:ui               # 前端开发服务器
 npm test                     # 运行测试
 npm run build:ui             # 构建前端
+npm run build:cloudrun       # 打包 Cloud Run Node 服务入口 (dist/server.mjs)
+npm run start:cloudrun       # 本地启动 Cloud Run Node 服务
 npm run db:migrate:local     # 本地数据库迁移
 npm run deploy               # 构建 + 部署到 Cloudflare
 ```
@@ -552,7 +592,11 @@ npm run deploy               # 构建 + 部署到 Cloudflare
 ├── pnpm-workspace.yaml       # pnpm workspace（与 npm workspaces 并存）
 ├── wrangler.jsonc            # Cloudflare 配置 (D1 + Assets + run_worker_first)
 ├── vercel.json               # Vercel 配置 (framework:null + maxDuration + 单函数 + SPA 重写)
-├── .env.example              # 环境变量参考 (Cloudflare + Vercel/Neon)
+├── Dockerfile                # Cloud Run 多阶段容器构建 (pnpm + admin-ui + dist/server.mjs)
+├── .dockerignore             # Docker 构建忽略规则
+├── cloudbuild.yaml           # Google Cloud Build CI/CD 配置 (Artifact Registry + Cloud Run)
+├── DEPLOYMENT.md             # 多平台部署指南 (Cloudflare / Vercel / Cloud Run)
+├── .env.example              # 环境变量参考 (Cloudflare + Neon)
 ├── migrations/               # D1 数据库迁移 (0001–0009)
 │   ├── 0001_init.sql         # 核心表 (config / providers / usage_daily)
 │   ├── 0002_call_logs.sql    # 调用记录表
@@ -564,10 +608,13 @@ npm run deploy               # 构建 + 部署到 Cloudflare
 │   ├── 0008_call_logs_enhance.sql  # 缓存追踪 + 密钥名
 │   ├── 0009_api_key_quota.sql      # api_keys 配额列 + key_usage_daily 表
 │   └── 0010_usage_hourly.sql       # usage_hourly 小时聚合表（本地时区日期切分）
-├── api/                      # Vercel 入口 + Neon 适配器
+├── api/                      # Vercel 入口 + Neon 适配器 (Cloud Run 复用其桥接与 Neon 客户端)
 │   ├── index.ts              # Vercel 函数 (process.env → env → app.fetch, 双桥接)
 │   └── neon.ts               # D1 兼容客户端 (SQL SQLite→Postgres 翻译)
-├── src/                       # 共享后端源码 (TypeScript, 双平台)
+├── cloudrun/                 # Google Cloud Run Node 入口与打包脚本
+│   ├── server.ts             # Node HTTP 服务 (0.0.0.0:$PORT + 静态面板托管 + SPA 回退)
+│   └── build.mjs             # esbuild 打包脚本 (兼容 npm / 严格 pnpm 环境)
+├── src/                       # 共享后端源码 (TypeScript, 多平台)
 │   ├── index.ts              # Cloudflare 入口: prepareRuntime + app.fetch
 │   ├── app.ts                # 共享 Hono 应用 (双平台复用, 路由挂载)
 │   ├── runtime.ts            # 平台/数据库自动检测 (env var)
