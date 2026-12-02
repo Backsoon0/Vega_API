@@ -85,32 +85,33 @@
 
 <div
   class="card card-pad"
-  style="display:flex;align-items:center;gap:14px;padding:14px 18px;{provider.enabled ? '' : 'opacity:.62'}"
+  style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px 14px;padding:14px 18px;{provider.enabled ? '' : 'opacity:.62'}"
   role="article"
   aria-label={`${provider.name} — ${provider.enabled ? "已启用" : "已禁用"}`}
 >
-  <!-- Type tag -->
-  <span class="tag {typeTag[provider.type] || 'tag-muted'}" style="flex-shrink:0">
-    <span class="t-dot" style="background:currentColor;border-radius:50%"></span>
-    {typeLabels[provider.type] || provider.type}
-  </span>
+  <!-- Type tag + Info -->
+  <div style="display:flex;align-items:center;gap:14px;flex:1;min-width:220px">
+    <span class="tag {typeTag[provider.type] || 'tag-muted'}" style="flex-shrink:0">
+      <span class="t-dot" style="background:currentColor;border-radius:50%"></span>
+      {typeLabels[provider.type] || provider.type}
+    </span>
 
-  <!-- Info -->
-  <div style="flex:1;min-width:0">
-    <div class="row">
-      <span style="font-weight:600;color:var(--fg)">{provider.name}</span>
-      {#if (provider.hiddenModels || []).length > 0}
-        <span style="font-size:10px;color:var(--muted);background:var(--input);border:1px solid var(--b-def);padding:1px 7px;border-radius:999px">隐藏 {(provider.hiddenModels || []).length}</span>
-      {/if}
-      <span
-        style="width:7px;height:7px;border-radius:50%;background:{provider.enabled ? 'var(--success)' : 'var(--muted)'};box-shadow:{provider.enabled ? '0 0 8px var(--accent-glow)' : 'none'}"
-      ></span>
+    <div style="flex:1;min-width:0">
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <span style="font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{provider.name}</span>
+        {#if (provider.hiddenModels || []).length > 0}
+          <span style="font-size:10px;color:var(--muted);background:var(--input);border:1px solid var(--b-def);padding:1px 7px;border-radius:999px">隐藏 {(provider.hiddenModels || []).length}</span>
+        {/if}
+        <span
+          style="width:7px;height:7px;border-radius:50%;flex-shrink:0;background:{provider.enabled ? 'var(--success)' : 'var(--muted)'};box-shadow:{provider.enabled ? '0 0 8px var(--accent-glow)' : 'none'}"
+        ></span>
+      </div>
+      <div class="mono" style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{provider.id} · 权重 {provider.weight}</div>
     </div>
-    <div class="mono" style="font-size:11px;color:var(--muted)">{provider.id} · 权重 {provider.weight}</div>
   </div>
 
   <!-- Actions -->
-  <div class="row">
+  <div class="row" style="flex-shrink:0">
     <button class="icon-btn" style="width:36px;height:36px;color:{provider.hiddenModels && provider.hiddenModels.length ? 'var(--accent)' : 'var(--fg-2)'}" onclick={openHidden} title="管理隐藏模型" aria-label={`管理 ${provider.name} 的隐藏模型`}>
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></svg>
     </button>

@@ -246,16 +246,16 @@
 	}
 </script>
 
-<div class="card" style="padding:6px">
+<div class="card">
 	<!-- Header -->
-	<div class="card-head" style="padding:16px 16px">
+	<div class="card-head">
 		<div class="row">
 			<div style="width:32px;height:32px;border-radius:10px;display:grid;place-items:center;{keys.length > 0 || hasLegacyKey ? 'background:var(--accent-soft);color:var(--accent)' : 'background:var(--warning-soft);color:var(--warning)'}">
 				<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
 			</div>
 			<div>
 				<h2 style="font-size:13.5px;font-weight:600;color:var(--fg)">客户端 API Key</h2>
-				<div style="font-size:11px;color:var(--muted);margin-top:2px;font-weight:400">多个密钥 · 独立命名与追踪</div>
+				<div class="sub">多个密钥 · 独立命名、配额与追踪</div>
 			</div>
 		</div>
 		<button class="btn btn-soft btn-sm" onclick={() => { showInput = !showInput; hideRevealed(); }}>
@@ -264,21 +264,22 @@
 		</button>
 	</div>
 
+	<div style="padding:10px 12px;display:flex;flex-direction:column;gap:8px">
 	<!-- Loading -->
 	{#if loading}
-		<div class="row" style="padding:14px 16px;color:var(--muted);font-size:13px"><Spinner size="sm" /> 加载中...</div>
+		<div class="row" style="padding:12px 8px;color:var(--muted);font-size:13px"><Spinner size="sm" /> 加载中...</div>
 	{:else}
 		{#if keys.length === 0 && !hasLegacyKey}
-			<div class="row" style="margin:4px 16px;padding:12px 14px;border-radius:12px;background:var(--warning-soft);border:1px solid rgba(245,158,11,.2);color:var(--warning);font-size:13px">
+			<div class="row" style="margin:2px 4px;padding:12px 14px;border-radius:12px;background:var(--warning-soft);border:1px solid rgba(245,158,11,.2);color:var(--warning);font-size:13px">
 				<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" style="flex-shrink:0"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
 				<span>未设置密钥 — /v1/* 接口可公开访问</span>
 			</div>
 		{/if}
 
 		{#if hasLegacyKey}
-			<div style="margin:4px 16px;padding:12px 14px;border-radius:12px;background:var(--warning-soft);border:1px solid rgba(245,158,11,.2)">
-				<div class="between" style="color:var(--warning);font-size:13px">
-					<span class="row"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" style="flex-shrink:0"><path d="M10.3 3.2 2.3 18a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3L13.7 3.2a2 2 0 0 0-3.4 0z" /><path d="M12 9v4M12 17h.01" /></svg> ← 旧版兼容密钥 (未命名)</span>
+			<div style="margin:2px 4px;padding:12px 14px;border-radius:12px;background:var(--warning-soft);border:1px solid rgba(245,158,11,.2)">
+				<div class="between" style="flex-wrap:wrap;gap:8px;color:var(--warning);font-size:13px">
+					<span class="row"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" style="flex-shrink:0"><path d="M10.3 3.2 2.3 18a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3L13.7 3.2a2 2 0 0 0-3.4 0z" /><path d="M12 9v4M12 17h.01" /></svg> 旧版兼容密钥 (未命名)</span>
 					<span class="row">
 						<button class="btn btn-ghost btn-sm" onclick={() => { showMigrate = !showMigrate; migrateName = ''; }}>{showMigrate ? '取消' : '设置名称'}</button>
 						<button class="btn btn-danger btn-sm" onclick={handleDeleteLegacy}>删除</button>
@@ -294,28 +295,28 @@
 		{/if}
 
 		{#each keys as k (k.id)}
-			<div class="between" style="padding:11px 12px;border-radius:10px">
-				<div class="row">
-					<div style="width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:var(--cta-soft);color:var(--cta)">
+			<div class="between" style="flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:10px">
+				<div class="row" style="flex:1;min-width:220px">
+					<div style="width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex-shrink:0;background:var(--cta-soft);color:var(--cta)">
 						<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"><path d="M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78zm0 0L15.5 7.5" /></svg>
 					</div>
-					<div>
+					<div style="min-width:0;flex:1">
 						{#if renamingId === k.id}
-							<div class="row">
+							<div class="row" style="flex-wrap:wrap">
 								<input class="input" style="width:200px;padding:6px 10px;font-size:13px" bind:value={renameName} />
 								<button class="btn btn-accent btn-sm" onclick={handleRename}>保存</button>
 								<button class="btn btn-ghost btn-sm" onclick={cancelRename}>取消</button>
 							</div>
 						{:else}
-							<div style="font-size:13px;color:var(--fg)">{k.name}</div>
+							<div style="font-size:13px;font-weight:500;color:var(--fg)">{k.name}</div>
 						{/if}
 						<div class="mono" style="font-size:11px;color:var(--muted)">创建 {fmtDay(k.createdAt)}{#if k.lastUsedAt}<span style="margin-left:8px">最近 {fmtDate(k.lastUsedAt)}</span>{/if}</div>
 						<div style="font-size:11px;margin-top:3px">
 							{#if quotaId === k.id}
-								<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:4px">
-									<input class="input" style="width:92px;padding:5px 8px;font-size:12px" bind:value={quotaCalls} placeholder="调用上限" />
-									<input class="input" style="width:110px;padding:5px 8px;font-size:12px" bind:value={quotaTokens} placeholder="Token 上限" />
-									<select class="input" style="width:72px;padding:5px 6px;font-size:12px" bind:value={quotaPeriod}>
+								<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:6px">
+									<input class="input" style="width:110px;padding:6px 10px;font-size:12px" bind:value={quotaCalls} placeholder="调用上限" />
+									<input class="input" style="width:125px;padding:6px 10px;font-size:12px" bind:value={quotaTokens} placeholder="Token 上限" />
+									<select class="select" style="width:86px;padding:6px 28px 6px 10px;font-size:12px" bind:value={quotaPeriod}>
 										<option value="day">每日</option>
 										<option value="month">每月</option>
 									</select>
@@ -333,7 +334,7 @@
 						</div>
 					</div>
 				</div>
-				<div class="row">
+				<div class="row" style="flex-shrink:0">
 					{#if renamingId !== k.id}
 						<button class="icon-btn" style="width:34px;height:34px" title="重命名" onclick={() => startRename(k.id, k.name)}>
 							<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" /></svg>
@@ -352,30 +353,32 @@
 
 	<!-- New key input -->
 	{#if showInput}
-		<div style="margin:4px 16px 12px;padding:14px;border-radius:12px;background:var(--surface-3);border:1px dashed var(--b-str)">
+		<div style="margin:4px;padding:16px;border-radius:12px;background:var(--surface-3);border:1px dashed var(--b-str)">
 			<div class="row" style="flex-wrap:wrap">
-				<input class="input" style="flex:1;min-width:160px" bind:value={newKeyName} placeholder="密钥名称（如：我的应用、项目A）" />
-				<input class="input" style="flex:1;min-width:160px;font-family:var(--font-mono)" bind:value={newKeyValue} placeholder="自行设置 Key（留空将随机生成）" />
+				<input class="input" style="flex:1;min-width:180px" bind:value={newKeyName} placeholder="密钥名称（如：我的应用、项目A）" />
+				<input class="input" style="flex:1;min-width:180px;font-family:var(--font-mono)" bind:value={newKeyValue} placeholder="自行设置 Key（留空将随机生成）" />
 			</div>
-			<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:10px">
-				<input class="input" style="width:130px;font-size:12.5px" bind:value={newQuotaCalls} placeholder="调用上限（留空不限）" />
-				<input class="input" style="width:150px;font-size:12.5px" bind:value={newQuotaTokens} placeholder="Token 上限（留空不限）" />
-				<select class="input" style="width:76px;font-size:12.5px" bind:value={newQuotaPeriod}>
+			<div class="row" style="flex-wrap:wrap;gap:10px;margin-top:10px">
+				<input class="input" style="flex:1;min-width:170px;font-size:13px" bind:value={newQuotaCalls} placeholder="调用上限（留空不限）" />
+				<input class="input" style="flex:1;min-width:170px;font-size:13px" bind:value={newQuotaTokens} placeholder="Token 上限（留空不限）" />
+				<select class="select" style="width:96px;font-size:13px" bind:value={newQuotaPeriod}>
 					<option value="day">每日</option>
 					<option value="month">每月</option>
 				</select>
-				<span style="font-size:11px;color:var(--muted);align-self:center">配额可稍后在列表里修改</span>
 			</div>
-			<div class="row" style="margin-top:10px">
-				<button class="btn btn-primary btn-sm" onclick={() => newKeyValue.trim() ? handleSet() : handleGenerate()}>创建</button>
-				<button class="btn btn-ghost btn-sm" onclick={handleCancelInput}>取消</button>
+			<div class="between" style="flex-wrap:wrap;gap:10px;margin-top:12px">
+				<span style="font-size:11.5px;color:var(--muted)">配额可稍后在密钥列表中随时修改</span>
+				<div class="row">
+					<button class="btn btn-ghost btn-sm" onclick={handleCancelInput}>取消</button>
+					<button class="btn btn-primary btn-sm" onclick={() => newKeyValue.trim() ? handleSet() : handleGenerate()}>创建</button>
+				</div>
 			</div>
 		</div>
 	{/if}
 
 	<!-- Revealed key display -->
 	{#if revealedKey}
-		<div style="margin:4px 16px 12px;padding:14px;border-radius:12px;background:var(--input);border:1px solid rgba(245,158,11,.2)">
+		<div style="margin:4px;padding:14px;border-radius:12px;background:var(--input);border:1px solid rgba(245,158,11,.2)">
 			<div class="between" style="align-items:flex-start">
 				<div style="flex:1;min-width:0">
 					<div style="font-size:12px;color:var(--muted);margin-bottom:6px">密钥 "{revealedName}" 已创建 — 请立即复制保存：</div>
@@ -400,4 +403,5 @@
 			</p>
 		</div>
 	{/if}
+	</div>
 </div>

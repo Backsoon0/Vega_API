@@ -260,54 +260,58 @@
 	</div>
 {:else}
 	<!-- Overview stat cards -->
-	<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:16px">
-		<div class="card card-pad rise" style="--d:40ms">
-			<div style="font-size:11px;color:var(--muted);margin-bottom:8px">模型</div>
-			<div class="kpi-val" style="font-size:20px">{routeStats?.overview.models ?? models.length}</div>
+	<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:16px">
+		<div class="card card-pad rise" style="--d:40ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+			<div style="font-size:11.5px;color:var(--muted)">模型</div>
+			<div class="kpi-val" style="font-size:21px">{routeStats?.overview.models ?? models.length}</div>
+			<div style="font-size:10.5px;color:var(--muted)">已聚合路由</div>
 		</div>
-		<div class="card card-pad rise" style="--d:90ms">
-			<div style="font-size:11px;color:var(--muted);margin-bottom:8px">上游 Provider</div>
-			<div class="kpi-val" style="font-size:20px">{routeStats?.overview.upstreams ?? "—"}</div>
+		<div class="card card-pad rise" style="--d:90ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+			<div style="font-size:11.5px;color:var(--muted)">上游 Provider</div>
+			<div class="kpi-val" style="font-size:21px">{routeStats?.overview.upstreams ?? "—"}</div>
+			<div style="font-size:10.5px;color:var(--muted)">总配置数</div>
 		</div>
-		<div class="card card-pad rise" style="--d:140ms">
-			<div style="font-size:11px;color:var(--muted);margin-bottom:8px">健康上游</div>
-			<div class="kpi-val" style="font-size:20px;color:var(--success)">{routeStats ? routeStats.overview.healthyUpstreams : "—"}</div>
+		<div class="card card-pad rise" style="--d:140ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+			<div style="font-size:11.5px;color:var(--muted)">健康上游</div>
+			<div class="kpi-val" style="font-size:21px;color:var(--success)">{routeStats ? routeStats.overview.healthyUpstreams : "—"}</div>
+			<div style="font-size:10.5px;color:var(--muted)">可用节点</div>
 		</div>
-		<div class="card card-pad rise" style="--d:190ms">
-			<div style="font-size:11px;color:var(--muted);margin-bottom:8px">跟踪请求</div>
-			<div class="kpi-val" style="font-size:20px">{routeStats ? routeStats.overview.trackedRequests.toLocaleString() : "—"}</div>
-			<div style="font-size:10px;color:var(--muted);margin-top:4px">最近 {periodHours}h</div>
+		<div class="card card-pad rise" style="--d:190ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+			<div style="font-size:11.5px;color:var(--muted)">跟踪请求</div>
+			<div class="kpi-val" style="font-size:21px">{routeStats ? routeStats.overview.trackedRequests.toLocaleString() : "—"}</div>
+			<div style="font-size:10.5px;color:var(--muted)">最近 {periodHours}h</div>
 		</div>
-		<div class="card card-pad rise" style="--d:240ms">
-			<div style="font-size:11px;color:var(--muted);margin-bottom:8px">平均时延</div>
-			<div class="kpi-val" style="font-size:20px">{formatLatency(routeStats?.overview.averageLatencyMs ?? null)}</div>
+		<div class="card card-pad rise" style="--d:240ms;display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+			<div style="font-size:11.5px;color:var(--muted)">平均时延</div>
+			<div class="kpi-val" style="font-size:21px">{formatLatency(routeStats?.overview.averageLatencyMs ?? null)}</div>
+			<div style="font-size:10.5px;color:var(--muted)">真实样本</div>
 		</div>
 	</div>
 
 	<div class="grid grid-2 mb-lg">
 		<!-- Provider request volume -->
-		<div class="card rise" style="--d:280ms">
+		<div class="card rise" style="--d:280ms;display:flex;flex-direction:column">
 			<div class="card-head">
 				<div>
 					<h2><BarChart3 stroke-width={1.5} />Provider 请求量</h2>
 					<div class="sub">按调用记录聚合</div>
 				</div>
 			</div>
-			<div style="padding:18px 20px" id="reqBars">
+			<div style="padding:18px 20px;flex:1;display:flex;flex-direction:column;justify-content:center" id="reqBars">
 				{#if statsLoading && !routeStats}
 					<div style="height:200px;display:grid;place-items:center"><Spinner /></div>
 				{:else if statsError && !routeStats}
-					<div class="empty" style="padding:30px">{statsError}</div>
+					<div class="empty" style="min-height:200px;display:grid;place-items:center;padding:24px">{statsError}</div>
 				{:else if barProviders.length === 0}
-					<div class="empty" style="padding:30px">暂无数据</div>
+					<div class="empty" style="min-height:200px;display:grid;place-items:center;padding:24px">暂无数据</div>
 				{:else}
-					<EChart option={barOption} height={Math.min(320, Math.max(160, barProviders.length * 30 + 30))} />
+					<EChart option={barOption} height={Math.min(320, Math.max(200, barProviders.length * 30 + 30))} />
 				{/if}
 			</div>
 		</div>
 
 		<!-- Latency trend -->
-		<div class="card rise" style="--d:320ms">
+		<div class="card rise" style="--d:320ms;display:flex;flex-direction:column">
 			<div class="card-head">
 				<div>
 					<h2><Activity stroke-width={1.5} />延迟趋势 (ms)</h2>
@@ -315,9 +319,9 @@
 				</div>
 				<span style="font-size:12px;color:var(--muted)">平均 {formatLatency(routeStats?.overview.averageLatencyMs ?? null)}</span>
 			</div>
-			<div style="padding:18px 20px">
+			<div style="padding:18px 20px;flex:1;display:flex;flex-direction:column;justify-content:center">
 				{#if !routeStats || chartProviders.length === 0 || chartPoints.length === 0}
-					<div class="empty" style="padding:30px">暂无数据</div>
+					<div class="empty" style="min-height:200px;display:grid;place-items:center;padding:24px">暂无数据</div>
 				{:else}
 					<EChart option={latencyOption} height={200} />
 				{/if}
@@ -334,7 +338,7 @@
 		<div class="flex flex-wrap items-center gap-2.5">
 			<CustomSelect options={statusOptions} bind:value={statusFilter} onchange={() => {}} />
 			<CustomSelect options={modeOptions} bind:value={modeFilter} onchange={() => {}} />
-			<button class="btn btn-ghost btn-sm" onclick={() => { query = ""; statusFilter = "all"; modeFilter = "all"; }}>清除</button>
+			<button class="btn btn-ghost" style="height:41px;padding-inline:14px" onclick={() => { query = ""; statusFilter = "all"; modeFilter = "all"; }}>清除</button>
 		</div>
 	</div>
 
@@ -374,7 +378,7 @@
 							{:else}
 								<ChevronRight class="chev" stroke-width={2} />
 							{/if}
-							<span class="mono" style="font-weight:600;color:var(--fg)">{model.id}</span>
+							<span class="mono" style="font-weight:600;color:var(--fg);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{model.id}</span>
 							<button
 								type="button"
 								class="copy-btn {copiedId === model.id ? 'copied' : ''}"
@@ -388,17 +392,17 @@
 									<Copy stroke-width={1.9} />
 								{/if}
 							</button>
-							<span class="chip {MODE_TAG[model.routingMode]}" style="margin-left:auto">{MODE_LABELS[model.routingMode]}</span>
-							<span class="tag tag-muted">{stats.total} upstream{stats.total === 1 ? "" : "s"}</span>
+							<span class="chip {MODE_TAG[model.routingMode]}" style="margin-left:auto;flex-shrink:0">{MODE_LABELS[model.routingMode]}</span>
+							<span class="tag tag-muted" style="flex-shrink:0">{stats.total} upstream{stats.total === 1 ? "" : "s"}</span>
 						</div>
 						{#if modelExpanded}
 							<div class="tree-depth">
 								{#each model.providers as p, index (p.id)}
 									{@const health = providerHealth(p)}
 									{@const providerExpanded = expanded.providers.has(providerKey(model.id, p.id))}
-									<button type="button" class="tree-row" style="padding-left:22px" aria-expanded={providerExpanded} onclick={() => toggleProvider(model.id, p.id)}>
+									<button type="button" class="tree-row" style="padding-left:22px;flex-wrap:wrap" aria-expanded={providerExpanded} onclick={() => toggleProvider(model.id, p.id)}>
 										<span class="mono" style="font-size:11px;color:var(--muted);width:18px;text-align:center">{index === 0 ? "P" : index + 1}</span>
-										<span style="width:8px;height:8px;border-radius:50%;background:{HEALTH_DOT[health]};box-shadow:0 0 8px {HEALTH_DOT[health]}"></span>
+										<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:{HEALTH_DOT[health]};box-shadow:0 0 8px {HEALTH_DOT[health]}"></span>
 										<span style="color:var(--fg-2);font-size:13px">{p.name}</span>
 										<span class="tag {TYPE_TAG[p.type]}">{typeLabel(p.type)}</span>
 										<span class="tag tag-muted">{MATCHED_BY_LABELS[p.matchedBy]}</span>

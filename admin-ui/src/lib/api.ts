@@ -338,26 +338,50 @@ export interface PlaygroundChatResult {
 	usage: { promptTokens: number; completionTokens: number; totalTokens: number };
 }
 
+export interface PlaygroundChatOptions {
+	signal?: AbortSignal;
+	stream?: boolean;
+}
+
 export async function* playgroundChat(
 	providerId: string,
 	model: string,
 	messages: PlaygroundChatMessage[],
-	signal?: AbortSignal,
+	signalOrOpts?: AbortSignal | PlaygroundChatOptions,
 ): AsyncGenerator<PlaygroundChatEvent> {
+	const opts: PlaygroundChatOptions =
+		signalOrOpts instanceof AbortSignal ? { signal: signalOrOpts } : (signalOrOpts || {});
+	const stream = opts.stream !== false;
+
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 	if (_authToken) headers['Authorization'] = `Bearer ${_authToken}`;
 
 	const resp = await fetch('/admin/playground/chat', {
 		method: 'POST',
 		headers,
-		body: JSON.stringify({ providerId, model, messages, stream: true }),
-		signal,
+		body: JSON.stringify({ providerId, model, messages, stream }),
+		signal: opts.signal,
 	});
 
 	if (!resp.ok) {
 		let err: any;
 		try { err = await resp.json(); } catch { err = {}; }
 		throw new Error(err.error || `HTTP ${resp.status}`);
+	}
+
+	if (!stream) {
+		const data: PlaygroundChatResult = await resp.json();
+		if (data.reasoning) {
+			yield { type: 'reasoning-delta', text: data.reasoning };
+		}
+		if (data.content) {
+			yield { type: 'text-delta', text: data.content };
+		}
+		yield {
+			type: 'done',
+			usage: data.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+		};
+		return;
 	}
 
 	const reader = resp.body!.getReader();

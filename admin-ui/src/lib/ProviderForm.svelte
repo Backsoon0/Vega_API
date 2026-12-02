@@ -269,7 +269,7 @@
   </fieldset>
 
   <!-- Name + ID -->
-  <div style="display:grid;grid-template-columns:1fr;gap:16px">
+  <div class="pf-two-col">
     <div class="field" style="margin-bottom:0">
       <label for="pf-name">名称 <span style="color:var(--danger)">*</span></label>
       <input id="pf-name" type="text" class="input" bind:value={name} placeholder="如: Vertex AI Primary" required />
@@ -282,13 +282,13 @@
 
   <!-- ═══════════ Vertex AI Fields ═══════════ -->
   {#if type === "vertex_ai"}
-    <div style="padding:16px 18px;border-radius:14px;background:var(--input);border:1px solid var(--b-def)">
+    <div style="padding:16px 18px;border-radius:14px;background:var(--input);border:1px solid var(--b-def);display:flex;flex-direction:column;gap:14px">
       <span style="font-size:12px;font-weight:600;color:var(--fg-2);text-transform:uppercase;letter-spacing:.06em">Vertex AI 配置</span>
 
       <!-- Auth Mode Toggle -->
       <fieldset>
         <legend style="font-size:12px;font-weight:600;color:var(--fg-2);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px">认证方式 <span style="color:var(--danger)">*</span></legend>
-        <div style="display:grid;grid-template-columns:1fr;gap:8px">
+        <div class="pf-two-col" style="gap:8px">
           {#each vertexAuthOptions as opt}
             {@const isSelected = vAuthMode === opt.value}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -305,7 +305,7 @@
       </fieldset>
 
       <!-- Project ID + Location -->
-      <div style="display:grid;grid-template-columns:1fr;gap:16px">
+      <div class="pf-two-col">
         <div class="field" style="margin-bottom:0">
           <label for="pf-proj">项目 ID <span style="color:var(--danger)">*</span></label>
           <input id="pf-proj" type="text" class="input" style="font-family:var(--font-mono)" bind:value={vProjectId} placeholder="Google Cloud Project ID" required />
@@ -329,11 +329,11 @@
           <Alert type={importOk ? 'success' : 'error'} message={importStatus} />
         {/if}
 
-        <div class="field">
+        <div class="field" style="margin-bottom:0">
           <label for="pf-email">服务账号邮箱 <span style="color:var(--danger)">*</span></label>
           <input id="pf-email" type="text" class="input" style="font-family:var(--font-mono)" bind:value={vSaEmail} placeholder="xxx@yyy.iam.gserviceaccount.com" required />
         </div>
-        <div class="field">
+        <div class="field" style="margin-bottom:0">
           <label for="pf-key">私钥 (PEM){#if editing}<span style="color:var(--muted);font-weight:400;text-transform:none"> — 留空则不修改</span>{/if}</label>
           <textarea id="pf-key" class="textarea" style="font-family:var(--font-mono)" rows={5} bind:value={vPrivateKey} placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
         </div>
@@ -341,7 +341,7 @@
 
       <!-- ═══ API Key Mode ═══ -->
       {#if vAuthMode === "api_key"}
-        <div class="field">
+        <div class="field" style="margin-bottom:0">
           <label for="pf-vapikey">Vertex AI API Key <span style="color:var(--danger)">*</span>{#if editing}<span style="color:var(--muted);font-weight:400;text-transform:none"> — 留空则不修改</span>{/if}</label>
           <input id="pf-vapikey" type="password" class="input" style="font-family:var(--font-mono)" bind:value={vApiKey} placeholder="输入 Vertex AI API Key" />
           <p style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;margin-top:4px">
@@ -354,18 +354,18 @@
 
   <!-- ═══════════ API Key Fields ═══════════ -->
   {#if type === "google_ai_studio" || type === "openai" || type === "anthropic"}
-    <div style="padding:16px 18px;border-radius:14px;background:var(--input);border:1px solid var(--b-def)">
+    <div style="padding:16px 18px;border-radius:14px;background:var(--input);border:1px solid var(--b-def);display:flex;flex-direction:column;gap:14px">
       <span style="font-size:12px;font-weight:600;color:var(--fg-2);text-transform:uppercase;letter-spacing:.06em">
         {type === "anthropic" ? "Anthropic" : ""}{type === "google_ai_studio" ? "Google AI Studio" : ""}{type === "openai" ? "OpenAI" : ""} API 密钥配置
       </span>
 
-      <div class="field">
+      <div class="field" style="margin-bottom:0">
         <label for="pf-apikey">API Key <span style="color:var(--danger)">*</span>{#if editing}<span style="color:var(--muted);font-weight:400;text-transform:none"> — 留空则不修改</span>{/if}</label>
         <input id="pf-apikey" type="password" class="input" style="font-family:var(--font-mono)" bind:value={fApiKey} placeholder="输入 API Key" />
       </div>
 
       {#if type === "openai"}
-        <div class="field">
+        <div class="field" style="margin-bottom:0">
           <label for="pf-url">自定义 Base URL <span style="color:var(--muted);font-weight:400;text-transform:none">（可选）</span></label>
           <input id="pf-url" type="text" class="input" style="font-family:var(--font-mono)" bind:value={oBaseUrl} placeholder="https://api.openai.com/v1" />
         </div>
@@ -374,7 +374,7 @@
   {/if}
 
   <!-- ═══════════ Common: Weight + Enabled ═══════════ -->
-  <div style="display:grid;grid-template-columns:1fr;gap:16px">
+  <div class="pf-two-col" style="align-items:end">
     <div class="field" style="margin-bottom:0">
       <label for="pf-weight">权重</label>
       <input id="pf-weight" type="number" class="input" style="font-family:var(--font-mono)" bind:value={weight} min="0" max="100" />
@@ -383,7 +383,7 @@
     <!-- Toggle Switch -->
     <button
       type="button"
-      style="display:flex;align-items:center;gap:12px;cursor:pointer;background:none;border:none;color:inherit;font:inherit;align-self:end;padding-bottom:2px"
+      style="display:flex;align-items:center;gap:12px;cursor:pointer;background:var(--input);border:1px solid var(--b-def);border-radius:var(--r-sm);padding:8px 13px;height:41px;color:inherit;font:inherit"
       onclick={() => (enabled = !enabled)}
       role="switch"
       aria-checked={enabled}
@@ -412,3 +412,16 @@
     </button>
   </div>
 </form>
+
+<style>
+  .pf-two-col {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  @media (min-width: 520px) {
+    .pf-two-col {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+</style>

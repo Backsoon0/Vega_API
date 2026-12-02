@@ -294,7 +294,7 @@
     </div>
 
     <!-- Provider status -->
-    <div class="card rise" style="--d:280ms">
+    <div class="card rise" style="--d:280ms;display:flex;flex-direction:column">
       <div class="card-head">
         <div>
           <h2>
@@ -305,19 +305,19 @@
         </div>
         <a class="btn btn-ghost btn-sm" href="/dashboard/api-settings">管理</a>
       </div>
-      <div id="providerStatus" style="padding:6px">
+      <div id="providerStatus" style="flex:1;padding:8px 10px;max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:2px">
         {#each providers as p (p.id)}
           <div class="between" style="padding:9px 10px;border-radius:10px">
-            <div class="row">
-              <span style="width:8px;height:8px;border-radius:50%;background:{p.enabled ? 'var(--success)' : 'var(--muted)'};box-shadow:{p.enabled ? '0 0 8px var(--accent-glow)' : 'none'}"></span>
-              <span style="font-size:13px;color:var(--fg-2)">{p.name}</span>
+            <div class="row" style="min-width:0">
+              <span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:{p.enabled ? 'var(--success)' : 'var(--muted)'};box-shadow:{p.enabled ? '0 0 8px var(--accent-glow)' : 'none'}"></span>
+              <span style="font-size:13px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{p.name}</span>
               <span class="tag {TYPE_TAG[p.type]}">{TYPE_LABEL[p.type]}</span>
             </div>
-            <span style="font-size:12px;{p.enabled ? 'color:var(--success)' : 'color:var(--muted)'}">{p.enabled ? "运行中" : "已禁用"}</span>
+            <span style="font-size:12px;flex-shrink:0;{p.enabled ? 'color:var(--success)' : 'color:var(--muted)'}">{p.enabled ? "运行中" : "已禁用"}</span>
           </div>
         {/each}
         {#if providers.length === 0}
-          <p style="font-size:13px;color:var(--muted);text-align:center;padding:20px">暂无提供商，请到 API 设置页面添加</p>
+          <div class="empty" style="margin:auto;padding:30px 16px">暂无提供商，请到 API 设置页面添加</div>
         {/if}
       </div>
     </div>
@@ -336,18 +336,18 @@
       <button class="btn btn-ghost btn-sm" onclick={exportCsv} disabled={!report || totalCalls === 0}>导出 CSV</button>
     </div>
     <div class="grid grid-2" style="gap:8px">
-      <div style="padding:10px 16px 16px">
+      <div style="padding:12px 18px 16px">
         <div style="font-size:12px;color:var(--muted);margin:4px 0 10px">按模型分布（调用次数 Top 12）</div>
         {#if byModel.length === 0}
-          <div class="empty" style="padding:30px 0">暂无数据</div>
+          <div class="empty" style="min-height:160px;display:grid;place-items:center;padding:24px 0">暂无数据</div>
         {:else}
           <EChart option={modelOption} height={Math.min(320, Math.max(160, byModel.length * 26 + 40))} />
         {/if}
       </div>
-      <div style="padding:10px 16px 16px">
+      <div style="padding:12px 18px 16px">
         <div style="font-size:12px;color:var(--muted);margin:4px 0 10px">按密钥用量（调用次数）</div>
         {#if byKey.length === 0}
-          <div class="empty" style="padding:30px 0">暂无命名密钥用量</div>
+          <div class="empty" style="min-height:160px;display:grid;place-items:center;padding:24px 0">暂无命名密钥用量</div>
         {:else}
           <EChart option={keyOption} height={Math.min(320, Math.max(160, byKey.length * 26 + 40))} />
         {/if}
