@@ -141,23 +141,25 @@ describe("google-thinking: request normalization", () => {
 		expect(isGemini3OrNewer("gemini-2.5-pro")).toBe(false);
 	});
 
-	it("enables google.thinking_config.include_thoughts by default on Gemini thinking models", () => {
+	it("enables extra_body.google.thinking_config.include_thoughts by default on Gemini thinking models", () => {
 		const out = normalizeGoogleOpenAIThinking(
 			{ model: "gemini-2.5-pro", messages: [{ role: "user", content: "hi" }] },
 			"gemini-2.5-pro",
 		);
-		expect(out.google).toEqual({ thinking_config: { include_thoughts: true } });
+		expect(out.google).toBeUndefined();
+		expect(out.extra_body).toEqual({ google: { thinking_config: { include_thoughts: true } } });
 		expect(out.thinking_config).toBeUndefined();
 	});
 
-	it("translates reasoning_effort into google.thinking_config and removes conflicting reasoning_effort", () => {
+	it("translates reasoning_effort into extra_body.google.thinking_config and removes conflicting reasoning_effort", () => {
 		const out25 = normalizeGoogleOpenAIThinking(
 			{ model: "gemini-2.5-flash", messages: [], reasoning_effort: "high" },
 			"gemini-2.5-flash",
 		);
 		expect(out25.reasoning_effort).toBeUndefined();
-		expect(out25.google).toEqual({
-			thinking_config: { thinking_budget: 24576, include_thoughts: true },
+		expect(out25.google).toBeUndefined();
+		expect(out25.extra_body).toEqual({
+			google: { thinking_config: { thinking_budget: 24576, include_thoughts: true } },
 		});
 
 		const out3 = normalizeGoogleOpenAIThinking(
@@ -165,32 +167,34 @@ describe("google-thinking: request normalization", () => {
 			"gemini-3-pro",
 		);
 		expect(out3.reasoning_effort).toBeUndefined();
-		expect(out3.google).toEqual({
-			thinking_config: { thinking_level: "high", include_thoughts: true },
+		expect(out3.google).toBeUndefined();
+		expect(out3.extra_body).toEqual({
+			google: { thinking_config: { thinking_level: "high", include_thoughts: true } },
 		});
 	});
 
-	it("unwraps extra_body.google.thinking_config and Anthropic-style thinking without leaking invalid top-level keys", () => {
+	it("normalizes extra_body.google.thinking_config, double-wrapped extra_body, and Anthropic-style thinking without leaking top-level google", () => {
 		const fromAnthropic = normalizeGoogleOpenAIThinking(
 			{ model: "gemini-2.5-pro", messages: [], thinking: { type: "enabled", budget_tokens: 4096 } },
 			"gemini-2.5-pro",
 		);
 		expect(fromAnthropic.thinking).toBeUndefined();
-		expect(fromAnthropic.google).toEqual({
-			thinking_config: { thinking_budget: 4096, include_thoughts: true },
+		expect(fromAnthropic.google).toBeUndefined();
+		expect(fromAnthropic.extra_body).toEqual({
+			google: { thinking_config: { thinking_budget: 4096, include_thoughts: true } },
 		});
 
-		const fromExtraBody = normalizeGoogleOpenAIThinking(
+		const fromDoubleExtra = normalizeGoogleOpenAIThinking(
 			{
 				model: "gemini-3-flash",
 				messages: [],
-				extra_body: { google: { thinking_config: { thinking_level: "medium" } } },
+				extra_body: { extra_body: { google: { thinking_config: { thinking_level: "medium" } } } },
 			},
 			"gemini-3-flash",
 		);
-		expect(fromExtraBody.extra_body).toBeUndefined();
-		expect(fromExtraBody.google).toEqual({
-			thinking_config: { thinking_level: "medium", include_thoughts: true },
+		expect(fromDoubleExtra.google).toBeUndefined();
+		expect(fromDoubleExtra.extra_body).toEqual({
+			google: { thinking_config: { thinking_level: "medium", include_thoughts: true } },
 		});
 	});
 
@@ -202,6 +206,7 @@ describe("google-thinking: request normalization", () => {
 		expect(out.thinking).toBeUndefined();
 		expect(out.thinking_config).toBeUndefined();
 		expect(out.google).toBeUndefined();
+		expect(out.extra_body).toBeUndefined();
 	});
 
 	it("builds camelCase AI SDK thinkingConfig for Gemini models", () => {
@@ -337,10 +342,11 @@ describe("integration: /v1/chat/completions Gemini thoughts & timeout handling",
 		await waitOnExecutionContext(ctx);
 
 		expect(res.status).toBe(200);
-		// Request sent proper wire format without conflicting reasoning_effort
+		// Request sent proper wire format (`extra_body.google.thinking_config`) without top-level `google` or conflicting `reasoning_effort`
 		expect(capturedBody.reasoning_effort).toBeUndefined();
-		expect(capturedBody.google).toEqual({
-			thinking_config: { thinking_budget: 24576, include_thoughts: true },
+		expect(capturedBody.google).toBeUndefined();
+		expect(capturedBody.extra_body).toEqual({
+			google: { thinking_config: { thinking_budget: 24576, include_thoughts: true } },
 		});
 
 		// Response emitted clean reasoning_content chunks and separate content chunk

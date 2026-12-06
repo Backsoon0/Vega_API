@@ -106,37 +106,51 @@ function extractRawThinkingConfig(body: Record<string, unknown>): {
  * OpenAI-compatible endpoints (`generativelanguage.googleapis.com/v1beta/openai`
  * and `aiplatform.googleapis.com/.../endpoints/openapi`).
  *
- * Output wire format uses top-level `google.thinking_config` (the exact JSON
- * shape that the OpenAI SDK's `extra_body={"google":{"thinking_config":...}}`
- * merges onto the wire), strips non-standard keys (`thinking`, `thinking_config`,
- * `extra_body.google`), avoids sending conflicting `reasoning_effort` alongside
- * `google.thinking_config`, and enables `include_thoughts: true` by default on
- * Gemini thinking models unless explicitly disabled.
+ * Output wire format uses top-level `extra_body.google.thinking_config` (the
+ * literal protobuf field name on Google's OpenAI-compat request schema; sending
+ * top-level `google` fails with `400 Unknown name "google": Cannot find field.`),
+ * strips non-standard keys (`thinking`, `thinking_config`, top-level `google`),
+ * avoids sending conflicting `reasoning_effort` alongside `thinking_config`,
+ * and enables `include_thoughts: true` by default on Gemini thinking models
+ * unless explicitly disabled.
  */
 export function normalizeGoogleOpenAIThinking(
 	body: Record<string, unknown>,
 	modelId: string,
 ): Record<string, unknown> {
 	const copy: Record<string, unknown> = { ...body };
+
+	// Unwrap accidental double-nested `extra_body.extra_body` (e.g. Python SDK quirk).
+	const rawExtra = asRecord(copy.extra_body);
+	const nestedExtra = asRecord(rawExtra?.extra_body);
+	const effectiveExtra: Record<string, unknown> | undefined = rawExtra
+		? { ...rawExtra, ...(nestedExtra || {}) }
+		: undefined;
+	if (effectiveExtra) delete effectiveExtra.extra_body;
+	if (effectiveExtra) copy.extra_body = effectiveExtra;
+
 	const { tc, hasExplicitConfig, existingGoogle } = extractRawThinkingConfig(copy);
 
 	const thinking = asRecord(copy.thinking);
 	const effort = typeof copy.reasoning_effort === 'string' ? copy.reasoning_effort.trim().toLowerCase() : undefined;
 
-	// Strip non-standard / wrapper keys before forwarding to Google OpenAI-compat.
+	// Strip non-standard top-level keys before forwarding to Google OpenAI-compat.
+	// Google's OpenAI-compat protobuf rejects top-level `google`, `thinking`, `thinking_config`.
 	delete copy.thinking;
 	delete copy.thinking_config;
-	const extraBody = asRecord(copy.extra_body);
-	if (extraBody) {
-		const restExtra = { ...extraBody };
-		delete restExtra.google;
-		if (Object.keys(restExtra).length > 0) copy.extra_body = restExtra;
-		else delete copy.extra_body;
-	}
+	delete copy.google;
+
+	const restExtra: Record<string, unknown> = effectiveExtra ? { ...effectiveExtra } : {};
+	delete restExtra.google;
 
 	if (!isGeminiThinkingModel(modelId)) {
-		if (Object.keys(existingGoogle).length > 0) copy.google = existingGoogle;
-		else delete copy.google;
+		if (Object.keys(existingGoogle).length > 0) {
+			copy.extra_body = { ...restExtra, google: existingGoogle };
+		} else if (Object.keys(restExtra).length > 0) {
+			copy.extra_body = restExtra;
+		} else {
+			delete copy.extra_body;
+		}
 		return copy;
 	}
 
@@ -164,8 +178,8 @@ export function normalizeGoogleOpenAIThinking(
 		delete copy.reasoning_effort;
 	} else if (effort && VALID_THINKING_LEVELS.has(effort)) {
 		// Google's OpenAI-compat rejects sending BOTH `reasoning_effort` and
-		// `google.thinking_config`, and `reasoning_effort` alone leaves
-		// `include_thoughts` false. Translate effort into `google.thinking_config`
+		// `extra_body.google.thinking_config`, and `reasoning_effort` alone leaves
+		// `include_thoughts` false. Translate effort into `thinking_config`
 		// so both the effort level and visible thoughts work together.
 		if (nextTc.thinking_budget === undefined && nextTc.thinking_level === undefined) {
 			if (isGemini3OrNewer(modelId)) {
@@ -185,9 +199,12 @@ export function normalizeGoogleOpenAIThinking(
 		nextTc.include_thoughts = true;
 	}
 
-	copy.google = {
-		...existingGoogle,
-		thinking_config: nextTc,
+	copy.extra_body = {
+		...restExtra,
+		google: {
+			...existingGoogle,
+			thinking_config: nextTc,
+		},
 	};
 	return copy;
 }
