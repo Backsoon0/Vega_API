@@ -388,6 +388,11 @@ export function extractThoughtTags(text: string): { reasoning: string; content: 
 	};
 }
 
+function stripThoughtTags(text: string): string {
+	if (!text || (!text.includes(OPEN_TAG) && !text.includes(CLOSE_TAG))) return text;
+	return text.replace(/<thought>\r?\n?/g, '').replace(/\r?\n?<\/thought>/g, '');
+}
+
 /**
  * Normalize a single OpenAI-compat `delta` object (from Google AI Studio,
  * Vertex AI, or other reasoning providers) into separated `{ reasoning, content }`.
@@ -407,17 +412,17 @@ export function normalizeStreamDeltaReasoning(
 	let handled = false;
 
 	if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-		reasoning += delta.reasoning_content;
+		reasoning += tagParser ? stripThoughtTags(delta.reasoning_content) : delta.reasoning_content;
 		handled = true;
 	} else if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
-		reasoning += delta.reasoning;
+		reasoning += tagParser ? stripThoughtTags(delta.reasoning) : delta.reasoning;
 		handled = true;
 	}
 
 	const isGoogleThoughtFlag = delta?.extra_content?.google?.thought === true;
 	if (typeof delta.content === 'string' && delta.content.length > 0) {
 		if (isGoogleThoughtFlag) {
-			reasoning += delta.content;
+			reasoning += stripThoughtTags(delta.content);
 			handled = true;
 		} else if (tagParser) {
 			const split = tagParser.push(delta.content);
@@ -444,19 +449,20 @@ export function normalizeMessageReasoning(
 ): { reasoning: string | null; content: string | null } {
 	let reasoning =
 		typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0
-			? msg.reasoning_content
+			? (parseThoughtTags ? stripThoughtTags(msg.reasoning_content) : msg.reasoning_content)
 			: typeof msg.reasoning === 'string' && msg.reasoning.length > 0
-				? msg.reasoning
+				? (parseThoughtTags ? stripThoughtTags(msg.reasoning) : msg.reasoning)
 				: '';
 
 	let content = typeof msg.content === 'string' ? msg.content : '';
 
 	if (msg?.extra_content?.google?.thought === true && content) {
-		reasoning = reasoning ? `${reasoning}${content}` : content;
+		const cleaned = stripThoughtTags(content);
+		reasoning = reasoning ? `${reasoning}${cleaned}` : cleaned;
 		content = '';
-	} else if (parseThoughtTags && content && content.includes(OPEN_TAG)) {
+	} else if (parseThoughtTags && content && (content.includes(OPEN_TAG) || content.includes(CLOSE_TAG))) {
 		const split = extractThoughtTags(content);
-		if (split.reasoning) {
+		if (split.reasoning || split.content !== content) {
 			reasoning = reasoning ? `${reasoning}${split.reasoning}` : split.reasoning;
 			content = split.content;
 		}

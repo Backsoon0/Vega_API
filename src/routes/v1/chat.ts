@@ -637,6 +637,8 @@ async function handleOpenAIDirectStream(
 					// Normalize Gemini/reasoning deltas:
 					//   - Google `extra_content.google.thought: true` (text in `delta.content`)
 					//   - Google `<thought>...</thought>` tags embedded in `delta.content`
+					//     (Note: Google's JSON serializer escapes `<` as `\u003c`, so we MUST
+					//     scan for both literal `<` and `\u003c` / `\u003C`!)
 					//   - Alternate `delta.reasoning` field → `delta.reasoning_content`
 					//   - Combined `reasoning_content` + `content` in one chunk → split into two events
 					const rcIdx = json.indexOf(REASONING_KEY);
@@ -646,6 +648,8 @@ async function handleOpenAIDirectStream(
 						(isGoogleCompat && (
 							json.indexOf('"extra_content"') >= 0 ||
 							json.indexOf('<') >= 0 ||
+							json.indexOf('\\u003c') >= 0 ||
+							json.indexOf('\\u003C') >= 0 ||
 							(tagParser !== null && tagParser.hasPendingState())
 						));
 

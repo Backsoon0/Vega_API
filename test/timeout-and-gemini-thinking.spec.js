@@ -361,6 +361,65 @@ describe("integration: /v1/chat/completions Gemini thoughts & timeout handling",
 		expect(content).toBe("Hello world");
 	});
 
+	it("parses Google Unicode-escaped \\u003cthought\\u003e chunks (including repeated blocks) without leaking tags", async () => {
+		await saveProvider(env, {
+			id: "google-escaped",
+			type: "google_ai_studio",
+			name: "Google Escaped",
+			enabled: true,
+			models: ["gemini-2.5-pro"],
+			weight: 10,
+			config: { apiKey: "AIza-test-key" },
+		});
+		invalidateCaches();
+
+		// Google's JSON serializer escapes `<` / `>` as `\u003c` / `\u003e` on the wire
+		// and may emit multiple `<thought>...</thought>` blocks across SSE chunks.
+		const sseBody = [
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"role":"assistant","content":"\\u003cthought\\u003e\\nStep 1\\u003c/thought\\u003e"}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"\\u003cthought\\u003e\\nStep 2\\u003c/thought\\u003e"}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"Final answer"}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":10}}`,
+			"data: [DONE]",
+			"",
+		].join("\n\n");
+
+		fetchMock
+			.get("https://generativelanguage.googleapis.com")
+			.intercept({ path: "/v1beta/openai/chat/completions", method: "POST" })
+			.reply(200, sseBody, { headers: { "content-type": "text/event-stream" } });
+
+		const req = new Request("http://example.com/v1/chat/completions", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "gemini-2.5-pro",
+				stream: true,
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const ctx = createExecutionContext();
+		const res = await worker.fetch(req, env, ctx);
+		const text = await res.text();
+		await waitOnExecutionContext(ctx);
+
+		expect(res.status).toBe(200);
+		expect(text).not.toContain("<thought>");
+		expect(text).not.toContain("</thought>");
+		expect(text).not.toContain("\\u003c");
+
+		const events = text
+			.split("\n")
+			.filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+			.map((l) => JSON.parse(l.slice(6)));
+
+		const reasoning = events.map((e) => e.choices?.[0]?.delta?.reasoning_content || "").join("");
+		const content = events.map((e) => e.choices?.[0]?.delta?.content || "").join("");
+		expect(reasoning).toBe("Step 1Step 2");
+		expect(content).toBe("Final answer");
+	});
+
 	it("returns 504 with timeout_error and skips same-provider retry when upstream times out", async () => {
 		await saveProvider(env, {
 			id: "slow-google",
