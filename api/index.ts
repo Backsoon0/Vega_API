@@ -178,7 +178,7 @@ export default async function handler(req: any, res?: any): Promise<Response | v
 		// visible in the response instead of a generic 500.
 		console.error('Vercel handler error:', err);
 		const message = (err as Error)?.message || String(err);
-		const body = JSON.stringify({ error: `Function error: ${message}` }, null, 2);
+		const body = JSON.stringify({ error: { message: `Function error: ${message}`, type: 'server_error' } }, null, 2);
 		if (res && typeof res.statusCode === 'number') {
 			res.statusCode = 500;
 			res.setHeader('content-type', 'application/json');

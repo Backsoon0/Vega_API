@@ -11,7 +11,13 @@ import { recordUsage } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
-import { toJsonErrorBody, buildErrorHeaders } from '../../upstream-errors.js';
+import {
+	toJsonErrorBody,
+	buildErrorHeaders,
+	toProxySafeErrorStatus,
+	extractUpstreamErrorMessage,
+	errorTypeForStatus,
+} from '../../upstream-errors.js';
 import { getClientIp } from '../../request-util.js';
 
 /** Maximum request body size: 5 MB (matches chat completions and images). */
@@ -153,6 +159,8 @@ export async function runProviderFailover(opts: RunFailoverOptions): Promise<Res
 	const clientSignal = c.req.raw.signal;
 
 	let lastError = '';
+	let lastErrorStatus: number | undefined;
+	let lastRetryAfter: string | null = null;
 	for (const candidate of usable) {
 		if (!isProviderAllowed(candidate.provider.id)) {
 			console.warn(`Circuit breaker: skipping provider ${candidate.provider.id} (circuit open)`);
@@ -173,10 +181,15 @@ export async function runProviderFailover(opts: RunFailoverOptions): Promise<Res
 			});
 
 			if (response.status >= 400) {
-				lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
 				if (FATAL_4XX.has(response.status)) {
 					return response;
 				}
+				const errDetail = extractUpstreamErrorMessage(await response.text().catch(() => ''));
+				lastError = errDetail
+					? `Provider ${candidate.provider.id}: HTTP ${response.status} - ${errDetail}`
+					: `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+				lastErrorStatus = response.status;
+				lastRetryAfter = response.headers.get('Retry-After') || lastRetryAfter;
 				recordCBFailure(candidate.provider.id);
 				console.error(lastError);
 				continue;
@@ -186,14 +199,21 @@ export async function runProviderFailover(opts: RunFailoverOptions): Promise<Res
 			return response;
 		} catch (err) {
 			const isUpstream = err instanceof UpstreamHttpError;
-			const status = isUpstream ? err.status : 502;
+			const status = isUpstream ? err.status : 503;
 			const errText = isUpstream
 				? err.body
 				: err instanceof Error ? err.message : String(err);
-			lastError = `Provider ${candidate.provider.id}: ${isUpstream ? `HTTP ${status}` : errText}`;
+			const errDetail = extractUpstreamErrorMessage(errText);
+			lastError = isUpstream
+				? (errDetail ? `Provider ${candidate.provider.id}: HTTP ${status} - ${errDetail}` : `Provider ${candidate.provider.id}: HTTP ${status}`)
+				: `Provider ${candidate.provider.id}: ${errText}`;
+			lastErrorStatus = status;
+			if (isUpstream && err.headers) {
+				lastRetryAfter = err.headers.get('Retry-After') || lastRetryAfter;
+			}
 
 			if (FATAL_4XX.has(status)) {
-				return new Response(toJsonErrorBody(errText, `Upstream ${status}`), {
+				return new Response(toJsonErrorBody(errText, `Upstream ${status}`, dialect, status), {
 					status,
 					headers: buildErrorHeaders(
 						{ 'Content-Type': 'application/json', 'x-request-id': requestId },
@@ -225,11 +245,16 @@ export async function runProviderFailover(opts: RunFailoverOptions): Promise<Res
 		}
 	}
 
+	const finalStatus = toProxySafeErrorStatus(lastErrorStatus);
+	const finalHeaders: Record<string, string> = {
+		'x-should-retry': finalStatus === 429 || finalStatus >= 500 ? 'true' : 'false',
+	};
+	if (lastRetryAfter) finalHeaders['Retry-After'] = lastRetryAfter;
 	return makeErrorResponse(
 		`All providers failed for model '${modelId}'. Last error: ${lastError}`,
-		502,
-		'server_error',
+		finalStatus,
+		errorTypeForStatus(finalStatus, false, dialect),
 		dialect,
-		{ 'x-should-retry': 'true' },
+		finalHeaders,
 	);
 }

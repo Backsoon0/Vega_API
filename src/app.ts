@@ -36,6 +36,7 @@ import { anthropicMessagesRoutes } from './routes/anthropic/messages.js';
 
 // Router utilities
 import { loadProviders } from './router.js';
+import { formatDialectErrorBody } from './upstream-errors.js';
 
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -93,10 +94,40 @@ app.use('/anthropic/*', clientAuthMiddleware());
 
 app.route('/anthropic', anthropicMessagesRoutes);
 
-// Generic /v1/* fallback for unimplemented routes
+// ---- Global JSON error handler ----
+// Prevents Hono's default plain-text "Internal Server Error" (500) from reaching
+// JSON API clients (OpenAI/Gemini/Anthropic SDKs, Rikka, etc.).
+app.onError((err, c) => {
+	console.error('Unhandled app error:', err?.message || err, err?.stack);
+	const message = `Internal server error: ${err?.message || 'Unexpected error'}`;
+	const path = c.req.path;
+	const dialect = path.startsWith('/v1beta')
+		? 'google'
+		: path.startsWith('/anthropic')
+			? 'anthropic'
+			: 'openai';
+	return new Response(formatDialectErrorBody(message, 500, dialect), {
+		status: 500,
+		headers: { 'Content-Type': 'application/json' },
+	});
+});
+
+// Generic API fallbacks for unimplemented routes (never fall through to SPA HTML)
 app.all('/v1/*', async (c) => {
 	return c.json(
 		{ error: { message: `Route not implemented: ${c.req.path}`, type: 'invalid_request_error' } },
+		404,
+	);
+});
+app.all('/v1beta/*', async (c) => {
+	return c.json(
+		{ error: { code: 404, message: `Route not implemented: ${c.req.path}`, status: 'NOT_FOUND' } },
+		404,
+	);
+});
+app.all('/anthropic/*', async (c) => {
+	return c.json(
+		{ type: 'error', error: { message: `Route not implemented: ${c.req.path}`, type: 'not_found_error' } },
 		404,
 	);
 });

@@ -17,7 +17,13 @@ import { recordUsage, extractCacheTokens } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
-import { toJsonErrorBody } from '../../upstream-errors.js';
+import {
+	toJsonErrorBody,
+	toProxySafeErrorStatus,
+	extractUpstreamErrorMessage,
+	formatDialectErrorBody,
+	isHtmlResponse,
+} from '../../upstream-errors.js';
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
 import { getClientIp } from '../../request-util.js';
 import { handleV1BetaEmbed } from './embeddings.js';
@@ -383,10 +389,16 @@ async function handleGeminiDirectStream(
 		if (execCtx && (isLastAttempt || FATAL_4XX.has(upstreamResponse.status))) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 			{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
 			{ errorType: 'upstream_error', errorMessage: errText.slice(0, 300) }, 0, 0, clientKeyName));
-		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`), {
+		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`, 'google', upstreamResponse.status), {
 			status: upstreamResponse.status,
 			headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId }, upstreamResponse.status, upstreamResponse.headers),
 		});
+	}
+
+	if (isHtmlResponse(upstreamResponse)) {
+		const htmlText = await upstreamResponse.text().catch(() => '');
+		const summary = extractUpstreamErrorMessage(htmlText, 300);
+		throw new Error(`Upstream returned unexpected HTML response${summary ? `: ${summary}` : ''}`);
 	}
 
 	// Prefetch first SSE data line to detect immediate stream errors (rate limits, quota).
@@ -676,9 +688,15 @@ async function handleGeminiDirectNonStream(
 		if (execCtx && (isLastAttempt || FATAL_4XX.has(upstreamResponse.status))) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 			{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, false,
 			{ errorType: 'upstream_error', errorMessage: errText.slice(0, 300) }, 0, 0, clientKeyName));
-		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`), {
+		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`, 'google', upstreamResponse.status), {
 			status: upstreamResponse.status, headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId }, upstreamResponse.status, upstreamResponse.headers),
 		});
+	}
+
+	if (isHtmlResponse(upstreamResponse)) {
+		const htmlText = await upstreamResponse.text().catch(() => '');
+		const summary = extractUpstreamErrorMessage(htmlText, 300);
+		throw new Error(`Upstream returned unexpected HTML response${summary ? `: ${summary}` : ''}`);
 	}
 
 	const data: any = await upstreamResponse.json();
@@ -1173,6 +1191,8 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 	const failoverEnabled = await getFailoverEnabled(c.env);
 	const tryCandidates = failoverEnabled ? candidates : [candidates[0]];
 	let lastError = '';
+	let lastErrorStatus: number | undefined;
+	let lastRetryAfter: string | null = null;
 	let lastErrorWasTimeout = false;
 	let fatalResponse: Response | null = null;
 	for (const candidate of tryCandidates) {
@@ -1241,14 +1261,20 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 						: handleGeminiNonStream(body, requestId, directProvider, c.env, ip, execCtx, startMs, normModelId, clientSignal, clientKeyName, isLastAttempt));
 
 				if (response.status >= 400) {
-					lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
-					lastErrorWasTimeout = response.status === 504;
 					// 400/401/403: deterministic client/request error — return immediately;
 					// not a provider-health problem, so don't count toward the circuit.
 					if (FATAL_4XX.has(response.status)) {
 						fatalResponse = response;
 						break;
 					}
+					const errBodyText = await response.text().catch(() => '');
+					const errDetail = extractUpstreamErrorMessage(errBodyText);
+					lastError = errDetail
+						? `Provider ${candidate.provider.id}: HTTP ${response.status} - ${errDetail}`
+						: `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+					lastErrorStatus = response.status;
+					lastRetryAfter = response.headers.get('Retry-After') || lastRetryAfter;
+					lastErrorWasTimeout = response.status === 504;
 					recordCBFailure(candidate.provider.id);
 					if (response.status !== 504 && attempt < MAX_RETRIES) {
 						const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
@@ -1279,7 +1305,9 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 					: typeof err === 'string'
 						? err
 						: JSON.stringify(err);
+				const errStatus = typeof (err as any)?.statusCode === 'number' ? (err as any).statusCode : undefined;
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
+				lastErrorStatus = timedOut ? 504 : (errStatus ?? 503);
 				lastErrorWasTimeout = timedOut;
 				recordCBFailure(candidate.provider.id);
 				const willRetry = !timedOut && attempt < MAX_RETRIES;
@@ -1301,9 +1329,14 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 		}
 		if (fatalResponse) return fatalResponse;
 	}
-	return c.json(
-		{ error: { message: `All providers failed. Last error: ${lastError}`, code: lastErrorWasTimeout ? 504 : 502 } },
-		lastErrorWasTimeout ? 504 : 502,
-		{ 'x-should-retry': 'true' },
+	const finalStatus = toProxySafeErrorStatus(lastErrorStatus, lastErrorWasTimeout);
+	const finalHeaders: Record<string, string> = {
+		'Content-Type': 'application/json',
+		'x-should-retry': finalStatus === 429 || finalStatus >= 500 ? 'true' : 'false',
+	};
+	if (lastRetryAfter) finalHeaders['Retry-After'] = lastRetryAfter;
+	return new Response(
+		formatDialectErrorBody(`All providers failed. Last error: ${lastError}`, finalStatus, 'google', lastErrorWasTimeout),
+		{ status: finalStatus, headers: finalHeaders },
 	);
 });

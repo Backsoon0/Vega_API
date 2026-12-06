@@ -26,7 +26,13 @@ import { recordUsage } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
-import { toJsonErrorBody, buildErrorHeaders } from '../../upstream-errors.js';
+import {
+	toJsonErrorBody,
+	buildErrorHeaders,
+	toProxySafeErrorStatus,
+	extractUpstreamErrorMessage,
+	errorTypeForStatus,
+} from '../../upstream-errors.js';
 import { getClientIp, anySignal } from '../../request-util.js';
 
 export const v1ImageRoutes = new Hono<{ Bindings: Env }>();
@@ -52,6 +58,7 @@ class UpstreamHttpError extends Error {
 	constructor(
 		readonly status: number,
 		readonly body: string,
+		readonly headers?: Headers,
 	) {
 		super(`Upstream HTTP ${status}`);
 	}
@@ -114,7 +121,7 @@ async function handleOpenAIImagePassthrough(
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
-		throw new UpstreamHttpError(upstreamResponse.status, errText);
+		throw new UpstreamHttpError(upstreamResponse.status, errText, upstreamResponse.headers);
 	}
 
 	const data: any = await upstreamResponse.json().catch(() => null);
@@ -194,7 +201,7 @@ async function handleGoogleImageGeneration(
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
-		throw new UpstreamHttpError(upstreamResponse.status, errText);
+		throw new UpstreamHttpError(upstreamResponse.status, errText, upstreamResponse.headers);
 	}
 
 	const data: any = await upstreamResponse.json().catch(() => null);
@@ -341,6 +348,8 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 	const clientSignal = c.req.raw.signal;
 
 	let lastError = '';
+	let lastErrorStatus: number | undefined;
+	let lastRetryAfter: string | null = null;
 	for (const candidate of usable) {
 		// Circuit breaker: skip providers that have failed repeatedly
 		if (!isProviderAllowed(candidate.provider.id)) {
@@ -368,12 +377,17 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 			}
 
 			if (response.status >= 400) {
-				lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
 				// 400/401/403: deterministic client/request error — won't be fixed by
 				// switching providers, so return immediately without opening the circuit.
 				if (FATAL_4XX.has(response.status)) {
 					return response;
 				}
+				const errDetail = extractUpstreamErrorMessage(await response.text().catch(() => ''));
+				lastError = errDetail
+					? `Provider ${candidate.provider.id}: HTTP ${response.status} - ${errDetail}`
+					: `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+				lastErrorStatus = response.status;
+				lastRetryAfter = response.headers.get('Retry-After') || lastRetryAfter;
 				recordCBFailure(candidate.provider.id);
 				console.error(lastError);
 				continue;
@@ -382,16 +396,23 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 			return response;
 		} catch (err) {
 			const isUpstream = err instanceof UpstreamHttpError;
-			const status = isUpstream ? err.status : 502;
+			const status = isUpstream ? err.status : 503;
 			const errText = isUpstream
 				? err.body
 				: err instanceof Error ? err.message : String(err);
-			lastError = `Provider ${candidate.provider.id}: ${isUpstream ? `HTTP ${status}` : errText}`;
+			const errDetail = extractUpstreamErrorMessage(errText);
+			lastError = isUpstream
+				? (errDetail ? `Provider ${candidate.provider.id}: HTTP ${status} - ${errDetail}` : `Provider ${candidate.provider.id}: HTTP ${status}`)
+				: `Provider ${candidate.provider.id}: ${errText}`;
+			lastErrorStatus = status;
+			if (isUpstream && err.headers) {
+				lastRetryAfter = err.headers.get('Retry-After') || lastRetryAfter;
+			}
 
 			if (FATAL_4XX.has(status)) {
-				return new Response(toJsonErrorBody(errText, `Upstream ${status}`), {
+				return new Response(toJsonErrorBody(errText, `Upstream ${status}`, 'openai', status), {
 					status,
-					headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId }, status),
+					headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId }, status, isUpstream ? err.headers : undefined),
 				});
 			}
 
@@ -409,14 +430,19 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 		}
 	}
 
+	const finalStatus = toProxySafeErrorStatus(lastErrorStatus);
+	const finalHeaders: Record<string, string> = {
+		'x-should-retry': finalStatus === 429 || finalStatus >= 500 ? 'true' : 'false',
+	};
+	if (lastRetryAfter) finalHeaders['Retry-After'] = lastRetryAfter;
 	return c.json(
 		{
 			error: {
 				message: `All providers failed for model '${modelId}'. Last error: ${lastError}`,
-				type: 'server_error',
+				type: errorTypeForStatus(finalStatus, false, 'openai'),
 			},
 		},
-		502,
-		{ 'x-should-retry': 'true' },
+		finalStatus as any,
+		finalHeaders,
 	);
 });

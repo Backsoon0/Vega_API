@@ -436,7 +436,7 @@ describe("integration: /v1/chat/completions Gemini thoughts & timeout handling",
 		expect(content).toBe("Final answer");
 	});
 
-	it("returns 504 with timeout_error and skips same-provider retry when upstream times out", async () => {
+	it("returns 503 (proxy-safe) with timeout_error and skips same-provider retry when upstream times out", async () => {
 		await saveProvider(env, {
 			id: "slow-google",
 			type: "google_ai_studio",
@@ -473,7 +473,9 @@ describe("integration: /v1/chat/completions Gemini thoughts & timeout handling",
 		const json = await res.json();
 		await waitOnExecutionContext(ctx);
 
-		expect(res.status).toBe(504);
+		// Uses 503 instead of 504 so reverse proxies like Cloudflare Orange Cloud
+		// do not overwrite the JSON error body with an HTML Gateway Timeout page.
+		expect(res.status).toBe(503);
 		expect(json.error.type).toBe("timeout_error");
 		expect(json.error.message).toContain("Upstream connect timeout after 180s");
 		// Crucial: must NOT retry the same provider after a timeout

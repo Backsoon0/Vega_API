@@ -16,7 +16,13 @@ import { recordUsage, extractCacheTokens } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
-import { toJsonErrorBody } from '../../upstream-errors.js';
+import {
+	toJsonErrorBody,
+	toProxySafeErrorStatus,
+	extractUpstreamErrorMessage,
+	errorTypeForStatus,
+	isHtmlResponse,
+} from '../../upstream-errors.js';
 import { getClientIp } from '../../request-util.js';
 import {
 	getUpstreamTimeouts,
@@ -272,10 +278,16 @@ async function handleAnthropicDirectStream(
 		if (execCtx && (isLastAttempt || FATAL_4XX.has(upstreamResponse.status))) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 			{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
 			{ errorType: 'upstream_error', errorMessage: errText.slice(0, 300) }, 0, 0, clientKeyName));
-		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`), {
+		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`, 'anthropic', upstreamResponse.status), {
 			status: upstreamResponse.status,
 			headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId, 'anthropic-version': '2023-06-01' }, upstreamResponse.status, upstreamResponse.headers),
 		});
+	}
+
+	if (isHtmlResponse(upstreamResponse)) {
+		const htmlText = await upstreamResponse.text().catch(() => '');
+		const summary = extractUpstreamErrorMessage(htmlText, 300);
+		throw new Error(`Upstream returned unexpected HTML response${summary ? `: ${summary}` : ''}`);
 	}
 
 	// Prefetch first SSE data line to detect immediate stream errors (rate limits, quota).
@@ -614,9 +626,15 @@ async function handleAnthropicDirectNonStream(
 		if (execCtx && (isLastAttempt || FATAL_4XX.has(upstreamResponse.status))) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 			{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, false,
 			{ errorType: 'upstream_error', errorMessage: errText.slice(0, 300) }, 0, 0, clientKeyName));
-		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`), {
+		return new Response(toJsonErrorBody(errText, `Upstream ${upstreamResponse.status}`, 'anthropic', upstreamResponse.status), {
 			status: upstreamResponse.status, headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId, 'anthropic-version': '2023-06-01' }, upstreamResponse.status, upstreamResponse.headers),
 		});
+	}
+
+	if (isHtmlResponse(upstreamResponse)) {
+		const htmlText = await upstreamResponse.text().catch(() => '');
+		const summary = extractUpstreamErrorMessage(htmlText, 300);
+		throw new Error(`Upstream returned unexpected HTML response${summary ? `: ${summary}` : ''}`);
 	}
 
 	const data: any = await upstreamResponse.json();
@@ -1195,6 +1213,8 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 	const failoverEnabled = await getFailoverEnabled(c.env);
 	const tryCandidates = failoverEnabled ? candidates : [candidates[0]];
 	let lastError = '';
+	let lastErrorStatus: number | undefined;
+	let lastRetryAfter: string | null = null;
 	let lastErrorWasTimeout = false;
 	let fatalResponse: Response | null = null;
 	for (const candidate of tryCandidates) {
@@ -1245,14 +1265,20 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 						: handleAnthropicNonStream(body, requestId, directProvider, c.env, ip, execCtx, startMs, normModelId, clientSignal, clientKeyName, isLastAttempt));
 
 				if (response.status >= 400) {
-					lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
-					lastErrorWasTimeout = response.status === 504;
 					// 400/401/403: deterministic client/request error — return immediately;
 					// not a provider-health problem, so don't count toward the circuit.
 					if (FATAL_4XX.has(response.status)) {
 						fatalResponse = response;
 						break;
 					}
+					const errBodyText = await response.text().catch(() => '');
+					const errDetail = extractUpstreamErrorMessage(errBodyText);
+					lastError = errDetail
+						? `Provider ${candidate.provider.id}: HTTP ${response.status} - ${errDetail}`
+						: `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+					lastErrorStatus = response.status;
+					lastRetryAfter = response.headers.get('Retry-After') || lastRetryAfter;
+					lastErrorWasTimeout = response.status === 504;
 					// 5xx or 429 (rate limit): server error — retry with backoff (except 504 timeout)
 					recordCBFailure(candidate.provider.id);
 					if (response.status !== 504 && attempt < MAX_RETRIES) {
@@ -1284,7 +1310,9 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 					: typeof err === 'string'
 						? err
 						: JSON.stringify(err);
+				const errStatus = typeof (err as any)?.statusCode === 'number' ? (err as any).statusCode : undefined;
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
+				lastErrorStatus = timedOut ? 504 : (errStatus ?? 503);
 				lastErrorWasTimeout = timedOut;
 				recordCBFailure(candidate.provider.id);
 				// Skip same-provider retries on timeout; retry on transient network/prefetch errors.
@@ -1308,15 +1336,20 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 		if (fatalResponse) return fatalResponse;
 	}
 
+	const finalStatus = toProxySafeErrorStatus(lastErrorStatus, lastErrorWasTimeout);
+	const finalHeaders: Record<string, string> = {
+		'x-should-retry': finalStatus === 429 || finalStatus >= 500 ? 'true' : 'false',
+	};
+	if (lastRetryAfter) finalHeaders['Retry-After'] = lastRetryAfter;
 	return c.json(
 		{
 			type: 'error',
 			error: {
 				message: `All providers failed. Last error: ${lastError}`,
-				type: lastErrorWasTimeout ? 'timeout_error' : 'api_error',
+				type: errorTypeForStatus(finalStatus, lastErrorWasTimeout, 'anthropic'),
 			},
 		},
-		lastErrorWasTimeout ? 504 : 502,
-		{ 'x-should-retry': 'true' },
+		finalStatus as any,
+		finalHeaders,
 	);
 });
