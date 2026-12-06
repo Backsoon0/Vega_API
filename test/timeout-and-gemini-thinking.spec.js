@@ -244,6 +244,21 @@ describe("google-thinking: response parsing", () => {
 		expect(content).toBe("Final answer.");
 	});
 
+	it("strips stray or split </thought> closing tags even when not inside <thought>", () => {
+		const parser = new ThoughtTagStreamParser();
+		// Simulates `<thought>` handled via `extra_content.google.thought: true`,
+		// followed by an unflagged chunk carrying `</thought>` split across chunks.
+		const a = parser.push("</tho");
+		const b = parser.push("ught>\nActual answer");
+		const c = parser.flush();
+
+		expect(a.reasoning + b.reasoning + c.reasoning).toBe("");
+		expect(a.content + b.content + c.content).toBe("Actual answer");
+
+		// Also handles stray closing tag in non-streaming extractThoughtTags
+		expect(extractThoughtTags("</thought>\nClean")).toEqual({ reasoning: "", content: "Clean" });
+	});
+
 	it("extracts <thought> blocks for non-streaming responses", () => {
 		const res = extractThoughtTags("<thought>\nLet me think...\n</thought>\n42");
 		expect(res.reasoning).toBe("Let me think...\n");
@@ -376,9 +391,10 @@ describe("integration: /v1/chat/completions Gemini thoughts & timeout handling",
 		// Google's JSON serializer escapes `<` / `>` as `\u003c` / `\u003e` on the wire
 		// and may emit multiple `<thought>...</thought>` blocks across SSE chunks.
 		const sseBody = [
-			`data: {"id":"g2","choices":[{"index":0,"delta":{"role":"assistant","content":"\\u003cthought\\u003e\\nStep 1\\u003c/thought\\u003e"}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"role":"assistant","content":"\\u003cthought\\u003e\\nStep 1","extra_content":{"google":{"thought":true}}}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"\\u003c/thought\\u003e"}}]}`,
 			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"\\u003cthought\\u003e\\nStep 2\\u003c/thought\\u003e"}}]}`,
-			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"Final answer"}}]}`,
+			`data: {"id":"g2","choices":[{"index":0,"delta":{"content":"\\u003c/thought\\u003e\\nFinal answer"}}]}`,
 			`data: {"id":"g2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":10}}`,
 			"data: [DONE]",
 			"",

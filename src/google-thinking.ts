@@ -315,16 +315,32 @@ export class ThoughtTagStreamParser {
 		while (buf.length > 0) {
 			if (!this.inThought) {
 				const openIdx = buf.indexOf(OPEN_TAG);
+				const closeIdx = buf.indexOf(CLOSE_TAG);
+				// Handle stray closing `</thought>` tags even when `inThought` is false
+				// (e.g. when `<thought>` arrived on an `extra_content.google.thought: true`
+				// chunk and the closing `</thought>` arrived on an unflagged chunk).
+				if (closeIdx >= 0 && (openIdx < 0 || closeIdx < openIdx)) {
+					if (closeIdx > 0) {
+						content += this.emitContent(buf.slice(0, closeIdx));
+					}
+					buf = buf.slice(closeIdx + CLOSE_TAG.length);
+					this.trimNextContentLeadingNewline = true;
+					continue;
+				}
 				if (openIdx >= 0) {
 					if (openIdx > 0) {
 						content += this.emitContent(buf.slice(0, openIdx));
 					}
 					buf = buf.slice(openIdx + OPEN_TAG.length);
-					if (buf.startsWith('\n')) buf = buf.slice(1);
+					if (buf.startsWith('\r\n')) buf = buf.slice(2);
+					else if (buf.startsWith('\n')) buf = buf.slice(1);
 					this.inThought = true;
 					continue;
 				}
-				const suffixLen = partialTagSuffixLength(buf, OPEN_TAG);
+				const suffixLen = Math.max(
+					partialTagSuffixLength(buf, OPEN_TAG),
+					partialTagSuffixLength(buf, CLOSE_TAG),
+				);
 				if (suffixLen > 0) {
 					content += this.emitContent(buf.slice(0, buf.length - suffixLen));
 					this.pending = buf.slice(buf.length - suffixLen);
@@ -378,7 +394,7 @@ export class ThoughtTagStreamParser {
 
 /** Extract `<thought>...</thought>` blocks from a non-streaming completion string. */
 export function extractThoughtTags(text: string): { reasoning: string; content: string } {
-	if (!text || !text.includes(OPEN_TAG)) return { reasoning: '', content: text };
+	if (!text || (!text.includes(OPEN_TAG) && !text.includes(CLOSE_TAG))) return { reasoning: '', content: text };
 	const parser = new ThoughtTagStreamParser();
 	const a = parser.push(text);
 	const b = parser.flush();
