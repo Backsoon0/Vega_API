@@ -19,6 +19,20 @@ import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as r
 import { toJsonErrorBody, buildErrorHeaders } from '../../upstream-errors.js';
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
 import { getClientIp, anySignal } from '../../request-util.js';
+import {
+	getUpstreamTimeouts,
+	createUpstreamTimeout,
+	readWithIdleTimeout,
+	isTimeoutError,
+	isClientAbortError,
+} from '../../upstream-timeout.js';
+import {
+	normalizeGoogleOpenAIThinking,
+	buildGoogleAISDKThinkingConfig,
+	ThoughtTagStreamParser,
+	normalizeStreamDeltaReasoning,
+	normalizeMessageReasoning,
+} from '../../google-thinking.js';
 
 export const v1ChatRoutes = new Hono<{ Bindings: Env }>();
 
@@ -201,25 +215,6 @@ function stripReasoningForGoogle(body: Record<string, unknown>): Record<string, 
 }
 
 /**
- * Normalize thinking config for Google/Vertex into `thinking_config` with
- * `includeThoughts: true`, so the OpenAI-compat passthrough (which forwards the
- * body verbatim) and the AI SDK path both enable thinking AND surface the raw
- * reasoning text. Gemini 3.x hides the chain of thought unless includeThoughts.
- */
-function normalizeGoogleThinking(body: Record<string, unknown>): Record<string, unknown> {
-	const t = body.thinking as Record<string, unknown> | undefined;
-	const tc = body.thinking_config as Record<string, unknown> | undefined;
-	if (t && typeof t === 'object' && t.type === 'enabled') {
-		const budget = typeof t.budget_tokens === 'number' ? t.budget_tokens : ((tc?.thinkingBudget as number) ?? 8192);
-		return { ...body, thinking_config: { ...(tc || {}), thinkingBudget: budget, includeThoughts: true } };
-	}
-	if (tc && typeof tc === 'object') {
-		return { ...body, thinking_config: { ...tc, includeThoughts: tc.includeThoughts ?? true } };
-	}
-	return body;
-}
-
-/**
  * Convert OpenAI `tools` (function definitions) to an AI SDK ToolSet so the
  * model can actually invoke tools through the AI SDK provider. OpenAI tool
  * definitions are `{ type: 'function', function: { name, description, parameters } }`;
@@ -287,30 +282,42 @@ function mapFinishReason(reason: string): string {
  * Detects thinking-related fields (Anthropic/Google/OpenAI formats) and maps them
  * to provider-native options so thinking/reasoning is enabled at the API level.
  */
-function buildProviderOptions(body: Record<string, unknown>): Record<string, Record<string, any>> {
+function buildProviderOptions(
+	body: Record<string, unknown>,
+	providerType?: string,
+	modelId?: string,
+): Record<string, Record<string, any>> {
 	const opts: Record<string, Record<string, any>> = {};
 
 	if (body.thinking && typeof body.thinking === 'object' && body.thinking !== null) {
 		const t = body.thinking as Record<string, unknown>;
 		// Anthropic format: { thinking: { type: "disabled" } } or { thinking: { type: "enabled", budget_tokens: 4000 } }
 		opts.anthropic = { thinking: t };
-		// Map to Google format. `includeThoughts: true` surfaces the raw reasoning
-		// text so clients see the chain of thought (Gemini 3.x hides it otherwise).
-		if (t.type === 'disabled') {
-			opts.google = { thinkingConfig: { thinkingBudget: 0 } };
-		} else if (t.type === 'enabled') {
-			const budget = typeof t.budget_tokens === 'number' ? t.budget_tokens : 8192;
-			opts.google = { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } };
-		}
 	}
 
-	// Google direct format: { thinking_config: { thinkingBudget: 8192 } }
-	if (body.thinking_config && typeof body.thinking_config === 'object' && body.thinking_config !== null) {
-		const tc = body.thinking_config as Record<string, unknown>;
-		opts.google = {
-			...(opts.google || {}),
-			thinkingConfig: { ...tc, includeThoughts: tc.includeThoughts ?? true },
-		};
+	if (providerType === 'google_ai_studio' || providerType === 'vertex_ai') {
+		const googleThinking = buildGoogleAISDKThinkingConfig(body, modelId || String(body.model || ''));
+		if (googleThinking) {
+			opts.google = { thinkingConfig: googleThinking };
+		}
+	} else {
+		// Legacy fallback when providerType is unspecified
+		if (body.thinking && typeof body.thinking === 'object' && body.thinking !== null) {
+			const t = body.thinking as Record<string, unknown>;
+			if (t.type === 'disabled') {
+				opts.google = { thinkingConfig: { thinkingBudget: 0 } };
+			} else if (t.type === 'enabled') {
+				const budget = typeof t.budget_tokens === 'number' ? t.budget_tokens : 8192;
+				opts.google = { thinkingConfig: { thinkingBudget: budget, includeThoughts: true } };
+			}
+		}
+		if (body.thinking_config && typeof body.thinking_config === 'object' && body.thinking_config !== null) {
+			const tc = body.thinking_config as Record<string, unknown>;
+			opts.google = {
+				...(opts.google || {}),
+				thinkingConfig: { ...tc, includeThoughts: tc.includeThoughts ?? true },
+			};
+		}
 	}
 
 	// OpenAI reasoning format: { reasoning_effort: "medium" }
@@ -354,7 +361,9 @@ async function handleOpenAIDirectStream(
 	upstreamBody.stream = true;
 
 	const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-	const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+	const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+	const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+	const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	// Send both headers: Bearer satisfies the OpenAI-compat endpoint, x-goog-api-key
@@ -365,20 +374,24 @@ async function handleOpenAIDirectStream(
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-	// Connect timeout: covers TCP + TLS + waiting for response headers. Some
-	// providers (Aliyun MaaS dedicated instances) queue requests while busy and
-	// delay response headers well beyond TCP/TLS time, so this must tolerate
-	// slow header arrival — 60s. Cancelled once fetch resolves so streaming
-	// body reads are NOT affected. clientSignal still aborts immediately when
-	// the client disconnects.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
-	const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: authHeaders,
-		body: JSON.stringify(upstreamBody),
-		signal: anySignal(connectController.signal, clientSignal),
-	}).finally(() => clearTimeout(connectTimer));
+	const timeouts = getUpstreamTimeouts(env);
+	// Connect timeout: covers TCP + TLS + waiting for response headers.
+	// Configurable & platform-aware (180s Cloud Run, 120s Cloudflare, 55s Vercel).
+	// Cancelled once fetch resolves so streaming body reads use idleTimeoutMs instead.
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'connect');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+			method: 'POST',
+			headers: authHeaders,
+			body: JSON.stringify(upstreamBody),
+			signal: anySignal(connectTimeout.controller.signal, clientSignal),
+		});
+	} catch (err) {
+		throw connectTimeout.classifyError(err, clientSignal);
+	} finally {
+		connectTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -407,7 +420,7 @@ async function handleOpenAIDirectStream(
 
 	try {
 		while (true) {
-			const { done, value } = await reader.read();
+			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
 			if (done) break;
 			prefetchBuf += decoder.decode(value, { stream: true });
 
@@ -449,7 +462,9 @@ async function handleOpenAIDirectStream(
 	const encoder = new TextEncoder();
 	const created = Math.floor(Date.now() / 1000);
 	const REASONING_KEY = '"reasoning_content":"';
+	const REASONING_ALT_KEY = '"reasoning":';
 	const CONTENT_KEY = '"content":';
+	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
 	const stream = new ReadableStream({
 		async start(controller) {
@@ -467,7 +482,28 @@ async function handleOpenAIDirectStream(
 			// HELD until the usage chunk arrives or the stream ends.
 			let pendingFinishReason: string | null = null;
 			let doneSent = false;
+			const flushTagParser = () => {
+				if (!tagParser) return;
+				const tail = tagParser.flush();
+				if (tail.reasoning) {
+					controller.enqueue(encoder.encode(
+						`data: ${JSON.stringify({
+							id: requestId, object: 'chat.completion.chunk', created, model: modelId,
+							choices: [{ index: 0, delta: { reasoning_content: tail.reasoning }, finish_reason: null }],
+						})}\n\n`,
+					));
+				}
+				if (tail.content) {
+					controller.enqueue(encoder.encode(
+						`data: ${JSON.stringify({
+							id: requestId, object: 'chat.completion.chunk', created, model: modelId,
+							choices: [{ index: 0, delta: { content: tail.content }, finish_reason: null }],
+						})}\n\n`,
+					));
+				}
+			};
 			const emitFinishChunk = (usage: unknown) => {
+				flushTagParser();
 				const u = usage && typeof usage === 'object' ? usage : undefined;
 				controller.enqueue(encoder.encode(
 					`data: ${JSON.stringify({
@@ -490,19 +526,22 @@ async function handleOpenAIDirectStream(
 			}, HEARTBEAT_MS);
 
 			let buf = prefetchBuf;
+			let firstDrain = true;
 
 			try {
 				while (true) {
-					// Idle timeout: if no data for 60s, upstream likely dead — abort
-					const { done, value } = await Promise.race([
-						reader.read(),
-						new Promise<never>((_, reject) =>
-							setTimeout(() => reject(new Error('Stream idle timeout: no data for 60s')), 60_000)
-						),
-					]);
-					if (done) break;
-					lastActivity = Date.now();
-					buf += decoder.decode(value, { stream: true });
+					if (firstDrain) {
+						// Process any complete lines already buffered during prefetch before
+						// calling reader.read() — otherwise a single-chunk SSE response would
+						// hit `done: true` on the first read and discard `prefetchBuf`.
+						firstDrain = false;
+					} else {
+						// Idle timeout: abort if upstream sends no data for idleTimeoutMs
+						const { done, value } = await readWithIdleTimeout(reader, timeouts.idleTimeoutMs, 'idle');
+						if (done) break;
+						lastActivity = Date.now();
+						buf += decoder.decode(value, { stream: true });
+					}
 
 					let nl: number;
 					while ((nl = buf.indexOf('\n')) >= 0) {
@@ -517,6 +556,7 @@ async function handleOpenAIDirectStream(
 						const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
 
 					if (json === '[DONE]') {
+						flushTagParser();
 						if (pendingFinishReason !== null) emitFinishChunk(undefined);
 						controller.enqueue(encoder.encode('data: [DONE]\n\n'));
 						doneSent = true;
@@ -594,31 +634,53 @@ async function handleOpenAIDirectStream(
 						continue;
 					}
 
-					// Rare: reasoning + content in same delta chunk → split into two events
+					// Normalize Gemini/reasoning deltas:
+					//   - Google `extra_content.google.thought: true` (text in `delta.content`)
+					//   - Google `<thought>...</thought>` tags embedded in `delta.content`
+					//   - Alternate `delta.reasoning` field → `delta.reasoning_content`
+					//   - Combined `reasoning_content` + `content` in one chunk → split into two events
 					const rcIdx = json.indexOf(REASONING_KEY);
-					if (rcIdx >= 0 && json.indexOf(CONTENT_KEY, rcIdx + REASONING_KEY.length) >= 0) {
+					const needsReasoningRewrite =
+						(rcIdx >= 0 && json.indexOf(CONTENT_KEY, rcIdx + REASONING_KEY.length) >= 0) ||
+						json.indexOf(REASONING_ALT_KEY) >= 0 ||
+						(isGoogleCompat && (
+							json.indexOf('"extra_content"') >= 0 ||
+							json.indexOf('<') >= 0 ||
+							(tagParser !== null && tagParser.hasPendingState())
+						));
+
+					if (needsReasoningRewrite) {
 						try {
 							const parsed = JSON.parse(json);
 							const delta = parsed?.choices?.[0]?.delta;
-							if (delta && delta.reasoning_content != null && delta.reasoning_content !== '') {
-								const rc = delta.reasoning_content;
-								const contentVal = delta.content;
-								delete delta.reasoning_content;
-								delete delta.content;
-								// Reasoning chunk: inherit upstream metadata, replace delta
-								if (rc) {
-									const rChunk = JSON.parse(json);
-									rChunk.choices[0].delta = { reasoning_content: rc };
-									controller.enqueue(encoder.encode(`data: ${JSON.stringify(rChunk)}\n\n`));
-								}
-								// Content chunk: original delta with only content
-								if (contentVal != null && contentVal !== '') {
-									delta.content = contentVal;
-									controller.enqueue(encoder.encode(`data: ${JSON.stringify(parsed)}\n\n`));
+							if (delta && typeof delta === 'object') {
+								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+								if (norm.handled) {
+									delete delta.reasoning_content;
+									delete delta.reasoning;
+									delete delta.content;
+									if (delta.extra_content?.google?.thought !== undefined) {
+										delete delta.extra_content.google.thought;
+										if (Object.keys(delta.extra_content.google).length === 0) delete delta.extra_content.google;
+										if (Object.keys(delta.extra_content).length === 0) delete delta.extra_content;
+									}
+									if (norm.reasoning) {
+										const rChunk = JSON.parse(json);
+										rChunk.choices[0].delta = {
+											...(delta.role ? { role: delta.role } : {}),
+											reasoning_content: norm.reasoning,
+										};
+										controller.enqueue(encoder.encode(`data: ${JSON.stringify(rChunk)}\n\n`));
+									}
+									const hasOtherDeltaFields = Object.keys(delta).some((k) => k !== 'role');
+									if (norm.content || hasOtherDeltaFields) {
+										if (norm.content) delta.content = norm.content;
+										controller.enqueue(encoder.encode(`data: ${JSON.stringify(parsed)}\n\n`));
+									}
+									continue;
 								}
 							}
-						} catch { /* skip */ }
-						continue;
+						} catch { /* fall through to raw passthrough */ }
 					}
 
 					// Normal chunk: pass through unchanged (content, reasoning, tool calls — all native)
@@ -629,6 +691,7 @@ async function handleOpenAIDirectStream(
 			// providers just close the connection), flush any finish chunk still
 			// held for a trailing usage chunk and terminate the SSE stream properly.
 			if (!doneSent && !streamError) {
+				flushTagParser();
 				if (pendingFinishReason !== null) emitFinishChunk(undefined);
 				controller.enqueue(encoder.encode('data: [DONE]\n\n'));
 				doneSent = true;
@@ -642,10 +705,11 @@ async function handleOpenAIDirectStream(
 				clearInterval(heartbeatTimer);
 				reader.releaseLock();
 				if (execCtx) {
+					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
 					execCtx.waitUntil(recordUsage(env, provider.provider.id, modelId, ip,
 						{ prompt: lastPromptTokens, completion: lastCompletionTokens },
 						!streamError, Date.now() - startMs, requestId, true,
-						streamError ? { errorType: 'stream_error', errorMessage: streamErrorMsg.slice(0, 300) } : {},
+						streamError ? { errorType: errType, errorMessage: streamErrorMsg.slice(0, 300) } : {},
 						lastCacheRead, lastCacheCreation, clientKeyName,
 					));
 				}
@@ -691,7 +755,9 @@ async function handleOpenAIDirectNonStream(
 		delete upstreamBody.stream;
 
 		const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-		const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+		const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+		const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+		const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
 		// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 		// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 		const authHeaders: Record<string, string> = isGoogleStudio
@@ -700,12 +766,21 @@ async function handleOpenAIDirectNonStream(
 				? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 				: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-		const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-			method: 'POST',
-			headers: authHeaders,
-			body: JSON.stringify(upstreamBody),
-			signal: anySignal(AbortSignal.timeout(120_000), clientSignal),
-		});
+		const timeouts = getUpstreamTimeouts(env);
+		const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+		let upstreamResponse: Response;
+		try {
+			upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+				method: 'POST',
+				headers: authHeaders,
+				body: JSON.stringify(upstreamBody),
+				signal: anySignal(responseTimeout.controller.signal, clientSignal),
+			});
+		} catch (err) {
+			throw responseTimeout.classifyError(err, clientSignal);
+		} finally {
+			responseTimeout.clear();
+		}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -739,12 +814,13 @@ async function handleOpenAIDirectNonStream(
 		));
 	}
 
+	const normalized = normalizeMessageReasoning(msg, isGoogleCompat);
 	const message: Record<string, unknown> = {
 		role: 'assistant',
-		content: msg.content || null,
+		content: normalized.content,
 	};
-	if (msg.reasoning_content) {
-		message.reasoning_content = msg.reasoning_content;
+	if (normalized.reasoning) {
+		message.reasoning_content = normalized.reasoning;
 	}
 	if (msg.tool_calls?.length) {
 		message.tool_calls = msg.tool_calls;
@@ -800,12 +876,11 @@ async function handleOpenAIStream(
 	);
 	const system = extractSystem(messages);
 
-		// Connect timeout: covers TCP + TLS + response headers. Mirrors the direct
-	// passthrough path above — 60s because busy upstreams (Aliyun MaaS queueing)
-	// delay response headers beyond TCP/TLS time. Cancelled on first chunk so
-	// streaming body reads are NOT affected.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
+	const timeouts = getUpstreamTimeouts(env);
+	// First-chunk timeout: covers TCP + TLS + response headers + first stream part
+	// (important for thinking models with large prompts). Cancelled once the first
+	// part arrives so subsequent streaming is not affected.
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'first_chunk');
 
 	const result = streamText({
 		model,
@@ -817,9 +892,9 @@ async function handleOpenAIStream(
 		stopSequences: (typeof body.stop === 'string' ? [body.stop] : body.stop) as string[] | undefined,
 		tools: openaiToolsToAISDK(body.tools) as any,
 		toolChoice: buildToolChoice(body.tool_choice) as any,
-		providerOptions: buildProviderOptions(body),
+		providerOptions: buildProviderOptions(body, provider.provider.type, provider.matchedModel),
 		headers: undefined,
-		abortSignal: anySignal(connectController.signal, clientSignal),
+		abortSignal: anySignal(connectTimeout.controller.signal, clientSignal),
 	});
 
 	// Prefetch first part from AI SDK stream to detect early errors (rate limits, quota).
@@ -830,7 +905,7 @@ async function handleOpenAIStream(
 
 	try {
 		const { value, done } = await streamIterator.next();
-		clearTimeout(connectTimer); // Connected successfully — cancel timeout
+		connectTimeout.clear(); // Connected successfully — cancel timeout
 		if (!done && value) {
 			firstPart = value;
 			if (value.type === 'error') {
@@ -842,9 +917,9 @@ async function handleOpenAIStream(
 			}
 		}
 	} catch (err) {
-		clearTimeout(connectTimer); // Timeout fired or connection error
+		connectTimeout.clear(); // Timeout fired or connection error
 		// Failure is recorded once by the failover loop's catch (single choke point).
-		throw err;
+		throw connectTimeout.classifyError(err, clientSignal);
 	}
 
 	if (prefetchError) {
@@ -1087,6 +1162,8 @@ async function handleOpenAINonStream(
 	);
 	const system = extractSystem(messages);
 
+	const timeouts = getUpstreamTimeouts(env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
 	const result = await generateText({
 		model,
 		messages: messages as any,
@@ -1097,17 +1174,18 @@ async function handleOpenAINonStream(
 		stopSequences: (typeof body.stop === 'string' ? [body.stop] : body.stop) as string[] | undefined,
 		tools: openaiToolsToAISDK(body.tools) as any,
 		toolChoice: buildToolChoice(body.tool_choice) as any,
-		providerOptions: buildProviderOptions(body),
+		providerOptions: buildProviderOptions(body, provider.provider.type, provider.matchedModel),
 		headers: undefined,
-		abortSignal: anySignal(AbortSignal.timeout(120_000), clientSignal),
+		abortSignal: anySignal(responseTimeout.controller.signal, clientSignal),
 	}).catch((err) => {
-		const msg = err instanceof Error ? err.message : String(err);
+		const classified = responseTimeout.classifyError(err, clientSignal);
+		const msg = classified instanceof Error ? classified.message : String(classified);
 		if (/empty assistant|no content generated/i.test(msg)) {
 			return null;
 		}
 		// Failure is recorded once by the failover loop's catch (single choke point).
-		throw err;
-	});
+		throw classified;
+	}).finally(() => responseTimeout.clear());
 
 	if (!result) {
 		return new Response(JSON.stringify({
@@ -1264,6 +1342,7 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 	const BASE_RETRY_DELAY_MS = 100;
 
 	let lastError = '';
+	let lastErrorWasTimeout = false;
 	let fatalResponse: Response | null = null;
 	for (const candidate of tryCandidates) {
 		// Circuit breaker: skip providers that have failed repeatedly
@@ -1272,10 +1351,11 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 			continue;
 		}
 
+		const isLastCandidate = candidate === tryCandidates[tryCandidates.length - 1];
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			// Usage is only recorded for the final attempt of the final candidate
 			// (retried/failover failures must not inflate usage counts).
-			const isLastAttempt = attempt === MAX_RETRIES && candidate === tryCandidates[tryCandidates.length - 1];
+			const isLastAttempt = attempt === MAX_RETRIES && isLastCandidate;
 			try {
 				const type = candidate.provider.type;
 				// Google/Vertex replayed tool-call history cannot round-trip Gemini
@@ -1300,7 +1380,7 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 					const cleanedModel = String(body.model).replace(/^(google\/|models\/)+/, '');
 					if (useDirect) {
 						skipVersioning = true;
-						directBody = normalizeGoogleThinking(stripReasoningForGoogle({ ...body, model: cleanedModel }));
+						directBody = normalizeGoogleOpenAIThinking(stripReasoningForGoogle({ ...body, model: cleanedModel }), cleanedModel);
 						directProvider = {
 							...candidate,
 							provider: { ...candidate.provider, config: { ...candidate.provider.config, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' } },
@@ -1309,15 +1389,17 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 						// AI SDK path (native Google API) — normalize model, keep original creds.
 						// Strip replayed thoughts: they can't be re-signed in OpenAI format,
 						// so Google rejects them (Gemini 2.5) or needs the sentinel (Gemini 3).
-						directBody = normalizeGoogleThinking(stripReasoningForGoogle(body));
+						directBody = stripReasoningForGoogle(body);
 						directProvider = { ...candidate, matchedModel: cleanedModel, provider: candidate.provider };
 					}
 				} else if (type === 'vertex_ai') {
 					const cfg = candidate.provider.config;
 					const loc = cfg.location || 'global';
+					const cleanedModel = String(body.model).replace(/^(google\/|models\/)+/, '');
 					if (useDirect) {
 						skipVersioning = true;
-						directBody = normalizeGoogleThinking(stripReasoningForGoogle({ ...body, model: String(body.model).startsWith('google/') ? body.model : 'google/' + body.model }));
+						const vertexModel = String(body.model).startsWith('google/') ? body.model : 'google/' + body.model;
+						directBody = normalizeGoogleOpenAIThinking(stripReasoningForGoogle({ ...body, model: vertexModel }), cleanedModel);
 						const vConfig: Record<string, string> = { ...cfg, baseUrl: `https://aiplatform.googleapis.com/v1/projects/${cfg.projectId}/locations/${loc}/endpoints/openapi` };
 						if (!isVertexApiKeyMode(cfg)) {
 							vConfig.apiKey = await getVertexAccessToken(cfg);
@@ -1325,8 +1407,7 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 						directProvider = { ...candidate, provider: { ...candidate.provider, config: vConfig } };
 					} else {
 						// AI SDK path (native Vertex API) — keep original config, drop `google/`/`models/` aliases.
-						const cleanedModel = String(body.model).replace(/^(google\/|models\/)+/, '');
-						directBody = normalizeGoogleThinking(stripReasoningForGoogle(body));
+						directBody = stripReasoningForGoogle(body);
 						directProvider = { ...candidate, matchedModel: cleanedModel, provider: candidate.provider };
 					}
 				}
@@ -1341,6 +1422,7 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 
 				if (response.status >= 400) {
 					lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+					lastErrorWasTimeout = response.status === 504;
 					// 400/401/403: deterministic client/request error — won't be fixed by
 					// switching providers, so return immediately. These are NOT a provider
 					// health problem, so they must not count toward the circuit breaker
@@ -1350,13 +1432,19 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 						fatalResponse = response;
 						break;
 					}
-					// 5xx or 429 (rate limit): server error — retry with backoff
+					// 5xx or 429 (rate limit): server error — retry with backoff (except 504 timeout)
 					recordCBFailure(candidate.provider.id);
-					if (attempt < MAX_RETRIES) {
+					if (response.status !== 504 && attempt < MAX_RETRIES) {
 						const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 						console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 						await new Promise((r) => setTimeout(r, delay));
 						continue;
+					}
+					if (response.status === 504 && isLastCandidate && !isLastAttempt && execCtx) {
+						execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, modelId, ip,
+							{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+							{ errorType: 'timeout_error', errorMessage: lastError.slice(0, 300) },
+							0, 0, clientKeyName));
 					}
 					console.error(lastError);
 					break;
@@ -1366,29 +1454,36 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 				if (!isStream) recordCBSuccess(candidate.provider.id);
 				return response;
 		} catch (err) {
+			// Client disconnected — never retry, never failover, never trip circuit breaker.
+			if (isClientAbortError(err) || clientSignal.aborted) {
+				return new Response(null, { status: 499 });
+			}
+			const timedOut = isTimeoutError(err);
 			const errMessage = err instanceof Error
 				? err.message
 				: typeof err === 'string'
 					? err
 					: JSON.stringify(err);
 			lastError = `Provider ${candidate.provider.id}: ${errMessage}`;
+			lastErrorWasTimeout = timedOut;
 			recordCBFailure(candidate.provider.id);
-			// Retry on transient network errors / stream prefetch failures
-			if (attempt < MAX_RETRIES) {
+			// Skip same-provider retries on timeout: retrying an already timed-out
+			// large/slow request on the same provider only doubles wait time and
+			// risks hitting downstream proxy timeouts (e.g. Cloudflare 100s 524).
+			const willRetry = !timedOut && attempt < MAX_RETRIES;
+			if (willRetry) {
 				const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 				console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 				await new Promise((r) => setTimeout(r, delay));
 				continue;
 			}
 			console.error(lastError);
-			// Single choke point for failed-request logging: every thrown error
-			// (connect abort, prefetch failure, generation error) lands here, so
-			// record only on the final candidate's final attempt — exactly once
-			// per client request, never double-counted with the success paths.
-			if (execCtx && isLastAttempt) {
+			// Single choke point for failed-request logging: record once on the
+			// final candidate when no more retries will run.
+			if (execCtx && isLastCandidate && !willRetry) {
 				execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, modelId, ip,
 					{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
-					{ errorType: 'failover_error', errorMessage: errMessage.slice(0, 300) },
+					{ errorType: timedOut ? 'timeout_error' : 'failover_error', errorMessage: errMessage.slice(0, 300) },
 					0, 0, clientKeyName));
 			}
 			break;
@@ -1401,10 +1496,10 @@ v1ChatRoutes.post('/chat/completions', async (c: Context<{ Bindings: Env }>) => 
 		{
 			error: {
 				message: `All providers failed for model '${modelId}'. Last error: ${lastError}`,
-				type: 'server_error',
+				type: lastErrorWasTimeout ? 'timeout_error' : 'server_error',
 			},
 		},
-		502,
+		lastErrorWasTimeout ? 504 : 502,
 		{ 'x-should-retry': 'true' },
 	);
 });

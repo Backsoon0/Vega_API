@@ -19,6 +19,12 @@ import { getProvider } from '../../config.js';
 import { createModelFromProvider } from '../../ai-providers.js';
 import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
 import { PROVIDER_HANDLERS, withTimeout } from '../../router.js';
+import {
+	normalizeGoogleOpenAIThinking,
+	ThoughtTagStreamParser,
+	normalizeStreamDeltaReasoning,
+	normalizeMessageReasoning,
+} from '../../google-thinking.js';
 
 export const adminPlaygroundRoutes = new Hono<{ Bindings: Env }>();
 
@@ -172,10 +178,14 @@ async function buildDirectRequest(
 	const openaiMessages = messages.map((m) => ({ role: m.role, content: m.content }));
 	if (system) openaiMessages.unshift({ role: 'system', content: system });
 
+	const isGoogleCompat = provider.type === 'google_ai_studio' || provider.type === 'vertex_ai';
+	const rawBody: Record<string, unknown> = { model: modelId, messages: openaiMessages };
+	const body = isGoogleCompat ? normalizeGoogleOpenAIThinking(rawBody, inModelId) : rawBody;
+
 	return {
 		url: `${baseUrl}/chat/completions`,
 		headers,
-		body: { model: modelId, messages: openaiMessages },
+		body,
 	};
 }
 
@@ -201,6 +211,8 @@ async function handleDirectStream(
 	}
 
 	const decoder = new TextDecoder();
+	const isGoogleCompat = provider.type === 'google_ai_studio' || provider.type === 'vertex_ai';
+	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
 		const stream = new ReadableStream({
 			async start(controller) {
@@ -230,11 +242,14 @@ async function handleDirectStream(
 								continue;
 							}
 							const delta = parsed?.choices?.[0]?.delta;
-							if (delta?.content) {
-								controller.enqueue(encodeLine({ type: 'text-delta', text: delta.content }));
-							}
-							if (delta?.reasoning_content) {
-								controller.enqueue(encodeLine({ type: 'reasoning-delta', text: delta.reasoning_content }));
+							if (delta && typeof delta === 'object') {
+								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+								if (norm.reasoning) {
+									controller.enqueue(encodeLine({ type: 'reasoning-delta', text: norm.reasoning }));
+								}
+								if (norm.content) {
+									controller.enqueue(encodeLine({ type: 'text-delta', text: norm.content }));
+								}
 							}
 							if (parsed?.usage) {
 								lastUsage = {
@@ -245,6 +260,11 @@ async function handleDirectStream(
 							}
 						} catch { /* ignore parse errors */ }
 					}
+				}
+				if (tagParser) {
+					const tail = tagParser.flush();
+					if (tail.reasoning) controller.enqueue(encodeLine({ type: 'reasoning-delta', text: tail.reasoning }));
+					if (tail.content) controller.enqueue(encodeLine({ type: 'text-delta', text: tail.content }));
 				}
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
@@ -290,10 +310,12 @@ async function handleDirectNonStream(
 	const choice = data.choices?.[0];
 	const msg = choice?.message || {};
 	const usage = data.usage || {};
+	const isGoogleCompat = provider.type === 'google_ai_studio' || provider.type === 'vertex_ai';
+	const normalized = normalizeMessageReasoning(msg, isGoogleCompat);
 
 	return c.json({
-		content: msg.content || null,
-		reasoning: msg.reasoning_content || null,
+		content: normalized.content,
+		reasoning: normalized.reasoning,
 		usage: {
 			promptTokens: usage.prompt_tokens || 0,
 			completionTokens: usage.completion_tokens || 0,

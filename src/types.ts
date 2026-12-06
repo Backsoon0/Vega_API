@@ -177,6 +177,12 @@ export interface Env {
 	POSTGRES_URL?: string;
 	/** Optional: "vercel", "cloudflare", or "cloudrun" — overrides automatic deployment detection. */
 	DEPLOYMENT_PLATFORM?: string;
+	/** Optional: upstream connect/first-chunk timeout in ms (clamped 5s–600s). */
+	UPSTREAM_CONNECT_TIMEOUT_MS?: string;
+	/** Optional: streaming idle timeout between chunks in ms (clamped 5s–600s). */
+	UPSTREAM_IDLE_TIMEOUT_MS?: string;
+	/** Optional: non-streaming upstream response timeout in ms (clamped 5s–600s). */
+	UPSTREAM_NONSTREAM_TIMEOUT_MS?: string;
 }
 
 /**

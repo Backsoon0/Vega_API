@@ -21,6 +21,20 @@ import { toJsonErrorBody } from '../../upstream-errors.js';
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
 import { getClientIp } from '../../request-util.js';
 import { handleV1BetaEmbed } from './embeddings.js';
+import {
+	getUpstreamTimeouts,
+	createUpstreamTimeout,
+	readWithIdleTimeout,
+	isTimeoutError,
+	isClientAbortError,
+} from '../../upstream-timeout.js';
+import {
+	normalizeGoogleOpenAIThinking,
+	buildGoogleAISDKThinkingConfig,
+	ThoughtTagStreamParser,
+	normalizeStreamDeltaReasoning,
+	normalizeMessageReasoning,
+} from '../../google-thinking.js';
 
 export const v1betaChatRoutes = new Hono<{ Bindings: Env }>();
 
@@ -139,13 +153,17 @@ function geminiToOpenAI(body: Record<string, unknown>): Record<string, unknown> 
 	}
 
 	const gc = body.generationConfig as Record<string, unknown> | undefined;
-	return {
+	const openaiReq: Record<string, unknown> = {
 		messages,
 		max_tokens: gc?.maxOutputTokens,
 		temperature: gc?.temperature,
 		top_p: gc?.topP,
 		stop: gc?.stopSequences,
 	};
+	if (gc?.thinkingConfig && typeof gc.thinkingConfig === 'object') {
+		openaiReq.thinking_config = gc.thinkingConfig;
+	}
+	return openaiReq;
 }
 
 /**
@@ -325,12 +343,17 @@ async function handleGeminiDirectStream(
 		baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
 	}
 
-	const upstreamBody = geminiToOpenAI(body);
+	let upstreamBody = geminiToOpenAI(body);
 	upstreamBody.stream = true;
 	(upstreamBody as any).model = rawModelId;
 
 	const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-	const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+	const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+	const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+	const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
+	if (isGoogleCompat) {
+		upstreamBody = normalizeGoogleOpenAIThinking(upstreamBody, rawModelId);
+	}
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	const authHeaders: Record<string, string> = isGoogleStudio
@@ -339,20 +362,21 @@ async function handleGeminiDirectStream(
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-	// Connect timeout: covers TCP + TLS + waiting for response headers. Some
-	// providers (Aliyun MaaS dedicated instances) queue requests while busy and
-	// delay response headers well beyond TCP/TLS time, so this must tolerate
-	// slow header arrival — 60s. Cancelled once fetch resolves so streaming
-	// body reads are NOT affected. clientSignal still aborts immediately when
-	// the client disconnects.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
-	const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: authHeaders,
-		body: JSON.stringify(upstreamBody),
-		signal: anySignal(connectController.signal, clientSignal),
-	}).finally(() => clearTimeout(connectTimer));
+	const timeouts = getUpstreamTimeouts(env);
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'connect');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+			method: 'POST',
+			headers: authHeaders,
+			body: JSON.stringify(upstreamBody),
+			signal: anySignal(connectTimeout.controller.signal, clientSignal),
+		});
+	} catch (err) {
+		throw connectTimeout.classifyError(err, clientSignal);
+	} finally {
+		connectTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -375,7 +399,7 @@ async function handleGeminiDirectStream(
 
 	try {
 		while (true) {
-			const { done, value } = await reader.read();
+			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
 			if (done) break;
 			prefetchBuf += decoder.decode(value, { stream: true });
 
@@ -428,6 +452,7 @@ async function handleGeminiDirectStream(
 	const encoder = new TextEncoder();
 	const ssePfx = altSse ? 'data: ' : '';
 	const sseSfx = altSse ? '\n\n' : '\n';
+	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
 	const stream = new ReadableStream({
 		async start(controller) {
@@ -442,7 +467,23 @@ async function handleGeminiDirectStream(
 			// AFTER finish_reason — so a finish chunk without usage is HELD until the
 			// usage chunk arrives or the stream ends, otherwise usageMetadata is 0.
 			let pendingFinishReason: string | null = null;
+			const emitThoughtPart = (thoughtText: string) => {
+				if (!thoughtText) return;
+				controller.enqueue(encoder.encode(ssePfx + JSON.stringify({
+					candidates: [{ content: { role: 'model', parts: [{ text: thoughtText, thought: true }] }, index: 0, safetyRatings: [] }],
+				}) + sseSfx));
+			};
+			const flushTagParser = () => {
+				if (!tagParser) return;
+				const tail = tagParser.flush();
+				if (tail.reasoning) emitThoughtPart(tail.reasoning);
+				if (tail.content) {
+					fullText += tail.content;
+					controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText)) + sseSfx));
+				}
+			};
 			const emitPendingFinish = () => {
+				flushTagParser();
 				controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText, pendingFinishReason!, {
 					inputTokens: lastInputTokens, outputTokens: lastOutputTokens,
 					totalTokens: lastInputTokens + lastOutputTokens,
@@ -462,16 +503,18 @@ async function handleGeminiDirectStream(
 			}, HEARTBEAT_MS);
 
 			let buf = prefetchBuf;
+			let firstDrain = true;
 
 			try {
 				while (true) {
-					const { done, value } = await Promise.race([
-						reader.read(),
-						new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Stream idle timeout: no data for 60s')), 60_000)),
-					]);
-					if (done) break;
-					lastActivity = Date.now();
-					buf += decoder.decode(value, { stream: true });
+					if (firstDrain) {
+						firstDrain = false;
+					} else {
+						const { done, value } = await readWithIdleTimeout(reader, timeouts.idleTimeoutMs, 'idle');
+						if (done) break;
+						lastActivity = Date.now();
+						buf += decoder.decode(value, { stream: true });
+					}
 
 					let nl: number;
 					while ((nl = buf.indexOf('\n')) >= 0) {
@@ -525,12 +568,16 @@ async function handleGeminiDirectStream(
 							continue;
 						}
 
-							const ct = delta?.content;
-							if (ct != null && ct !== '') { fullText += ct; controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText)) + sseSfx)); }
-
-							// reasoning_content must NOT be merged into the visible text output —
-							// accumulating it corrupts the final answer. Drop thinking deltas
-							// entirely (consistent with the AI SDK path, which also ignores them).
+							if (delta && typeof delta === 'object') {
+								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+								// Surface thoughts as native Gemini `{ text, thought: true }` parts
+								// without merging them into visible `fullText`.
+								if (norm.reasoning) emitThoughtPart(norm.reasoning);
+								if (norm.content) {
+									fullText += norm.content;
+									controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText)) + sseSfx));
+								}
+							}
 
 							if (delta?.tool_calls?.length) {
 								for (const tc of delta.tool_calls) {
@@ -543,8 +590,11 @@ async function handleGeminiDirectStream(
 						} catch { /* skip */ }
 					}
 				}
-				// Stream ended: flush any finish chunk still held for a usage chunk.
-				if (pendingFinishReason !== null && !streamError) emitPendingFinish();
+				// Stream ended: flush any buffered thoughts/text and any held finish chunk.
+				if (!streamError) {
+					flushTagParser();
+					if (pendingFinishReason !== null) emitPendingFinish();
+				}
 			} catch (err) {
 				streamError = true;
 				streamErrorMsg = err instanceof Error ? err.message : String(err);
@@ -552,10 +602,13 @@ async function handleGeminiDirectStream(
 			} finally {
 				clearInterval(heartbeatTimer);
 				reader.releaseLock();
-				if (execCtx) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-					{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
-					streamError ? { errorType: 'stream_error', errorMessage: streamErrorMsg.slice(0, 300) } : {},
-					0, 0, clientKeyName));
+				if (execCtx) {
+					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
+					execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
+						{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
+						streamError ? { errorType: errType, errorMessage: streamErrorMsg.slice(0, 300) } : {},
+						0, 0, clientKeyName));
+				}
 				// Circuit breaker: only count as success when the stream completed cleanly.
 				if (!streamError) recordCBSuccess(provider.provider.id);
 				controller.close();
@@ -584,11 +637,16 @@ async function handleGeminiDirectNonStream(
 	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
 	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
 
-	const upstreamBody = geminiToOpenAI(body);
+	let upstreamBody = geminiToOpenAI(body);
 	(upstreamBody as any).model = rawModelId;
 
 	const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-	const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+	const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+	const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+	const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
+	if (isGoogleCompat) {
+		upstreamBody = normalizeGoogleOpenAIThinking(upstreamBody, rawModelId);
+	}
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	const authHeaders: Record<string, string> = isGoogleStudio
@@ -597,12 +655,21 @@ async function handleGeminiDirectNonStream(
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-	const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: authHeaders,
-		body: JSON.stringify(upstreamBody),
-		signal: anySignal(AbortSignal.timeout(120_000), clientSignal),
-	});
+	const timeouts = getUpstreamTimeouts(env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+			method: 'POST',
+			headers: authHeaders,
+			body: JSON.stringify(upstreamBody),
+			signal: anySignal(responseTimeout.controller.signal, clientSignal),
+		});
+	} catch (err) {
+		throw responseTimeout.classifyError(err, clientSignal);
+	} finally {
+		responseTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -627,7 +694,10 @@ async function handleGeminiDirectNonStream(
 	const finishReason = fr === 'stop' ? 'STOP' : fr === 'length' ? 'MAX_TOKENS'
 		: fr === 'tool_calls' ? 'STOP' : fr === 'content_filter' ? 'SAFETY' : 'STOP';
 
-	const parts: Array<Record<string, unknown>> = [{ text: msg.content || '' }];
+	const normalized = normalizeMessageReasoning(msg, isGoogleCompat);
+	const parts: Array<Record<string, unknown>> = [];
+	if (normalized.reasoning) parts.push({ text: normalized.reasoning, thought: true });
+	parts.push({ text: normalized.content || '' });
 	if (msg.tool_calls?.length) for (const tc of msg.tool_calls) parts.push({ functionCall: { name: (tc.function || tc).name, args: parseFunctionArgs((tc.function || tc).arguments) } });
 
 	return new Response(JSON.stringify({
@@ -655,12 +725,15 @@ async function handleGeminiStream(
 	const { messages } = geminiToAISDK(body);
 	const genConfig = body.generationConfig as Record<string, unknown> | undefined;
 
-	// Connect timeout: covers TCP + TLS + response headers. Mirrors the direct
-	// passthrough path above — 60s because busy upstreams (Aliyun MaaS queueing)
-	// delay response headers beyond TCP/TLS time. Cancelled on first chunk so
-	// streaming body reads are NOT affected.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
+	const timeouts = getUpstreamTimeouts(env);
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'first_chunk');
+	const googleThinking =
+		provider.provider.type === 'google_ai_studio' || provider.provider.type === 'vertex_ai'
+			? buildGoogleAISDKThinkingConfig(
+					genConfig?.thinkingConfig ? { thinking_config: genConfig.thinkingConfig } : {},
+					provider.matchedModel,
+				)
+			: undefined;
 
 	const result = streamText({
 		model,
@@ -670,8 +743,9 @@ async function handleGeminiStream(
 		topP: genConfig?.topP as number | undefined,
 		stopSequences: (genConfig?.stopSequences as string[]) || undefined,
 		tools: geminiToolsToAISDK(body.tools) as any,
+		providerOptions: googleThinking ? { google: { thinkingConfig: googleThinking } } : undefined,
 		headers: undefined,
-		abortSignal: anySignal(connectController.signal, clientSignal),
+		abortSignal: anySignal(connectTimeout.controller.signal, clientSignal),
 	});
 
 	// Prefetch first part from AI SDK stream to detect early errors (rate limits, quota).
@@ -682,7 +756,7 @@ async function handleGeminiStream(
 
 	try {
 		const { value, done } = await streamIterator.next();
-		clearTimeout(connectTimer);
+		connectTimeout.clear();
 		if (!done && value) {
 			firstPart = value;
 			if (value.type === 'error') {
@@ -694,14 +768,8 @@ async function handleGeminiStream(
 			}
 		}
 	} catch (err) {
-		clearTimeout(connectTimer);
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw err;
+		connectTimeout.clear();
+		throw connectTimeout.classifyError(err, clientSignal);
 	}
 
 	if (prefetchError) {
@@ -765,6 +833,20 @@ async function handleGeminiStream(
 						controller.enqueue(
 							encoder.encode(ssePfx + geminiTextPfx + escJson(fullText) + geminiTextSfx + sseSfx),
 						);
+						break;
+
+					case 'reasoning-delta':
+						if (part.text) {
+							controller.enqueue(
+								encoder.encode(ssePfx + JSON.stringify({
+									candidates: [{
+										content: { role: 'model', parts: [{ text: part.text, thought: true }] },
+										index: 0,
+										safetyRatings: [],
+									}],
+								}) + sseSfx),
+							);
+						}
 						break;
 
 						case 'finish': {
@@ -901,6 +983,16 @@ async function handleGeminiNonStream(
 	const { messages } = geminiToAISDK(body);
 	const genConfig = body.generationConfig as Record<string, unknown> | undefined;
 
+	const timeouts = getUpstreamTimeouts(env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+	const googleThinking =
+		provider.provider.type === 'google_ai_studio' || provider.provider.type === 'vertex_ai'
+			? buildGoogleAISDKThinkingConfig(
+					genConfig?.thinkingConfig ? { thinking_config: genConfig.thinkingConfig } : {},
+					provider.matchedModel,
+				)
+			: undefined;
+
 	const result = await generateText({
 		model,
 		messages: messages as any,
@@ -909,22 +1001,17 @@ async function handleGeminiNonStream(
 		topP: genConfig?.topP as number | undefined,
 		stopSequences: (genConfig?.stopSequences as string[]) || undefined,
 		tools: geminiToolsToAISDK(body.tools) as any,
+		providerOptions: googleThinking ? { google: { thinkingConfig: googleThinking } } : undefined,
 		headers: undefined,
-		abortSignal: anySignal(AbortSignal.timeout(120_000), clientSignal),
+		abortSignal: anySignal(responseTimeout.controller.signal, clientSignal),
 	}).catch((err) => {
-		const msg = err instanceof Error ? err.message : String(err);
+		const classified = responseTimeout.classifyError(err, clientSignal);
+		const msg = classified instanceof Error ? classified.message : String(classified);
 		if (/empty assistant|no content generated/i.test(msg)) {
 			return null;
 		}
-		// Record usage only on the final attempt to avoid double-counting on retry/failover.
-		if (isLastAttempt && execCtx) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, false,
-				{ errorType: 'upstream_error', errorMessage: msg.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw err;
-	});
+		throw classified;
+	}).finally(() => responseTimeout.clear());
 
 	if (!result) {
 		return new Response(JSON.stringify({
@@ -969,8 +1056,12 @@ async function handleGeminiNonStream(
 		);
 	}
 
-	// Build parts with optional function calls
-	const parts: Array<Record<string, unknown>> = [{ text: result.text }];
+	// Build parts with optional thought part and function calls
+	const parts: Array<Record<string, unknown>> = [];
+	if (result.reasoningText) {
+		parts.push({ text: result.reasoningText, thought: true });
+	}
+	parts.push({ text: result.text });
 	const toolCalls = result.toolCalls;
 	if (toolCalls?.length) {
 		for (const tc of toolCalls) {
@@ -1082,16 +1173,18 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 	const failoverEnabled = await getFailoverEnabled(c.env);
 	const tryCandidates = failoverEnabled ? candidates : [candidates[0]];
 	let lastError = '';
+	let lastErrorWasTimeout = false;
 	let fatalResponse: Response | null = null;
 	for (const candidate of tryCandidates) {
 		if (!isProviderAllowed(candidate.provider.id)) {
 			console.warn(`Circuit breaker: skipping provider ${candidate.provider.id} (circuit open)`);
 			continue;
 		}
+		const isLastCandidate = candidate === tryCandidates[tryCandidates.length - 1];
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			// Usage is only recorded for the final attempt of the final candidate
 			// (retried/failover failures must not inflate usage counts).
-			const isLastAttempt = attempt === MAX_RETRIES && candidate === tryCandidates[tryCandidates.length - 1];
+			const isLastAttempt = attempt === MAX_RETRIES && isLastCandidate;
 			try {
 				const type = candidate.provider.type;
 				// Google/Vertex tool-call history can't round-trip Gemini thought
@@ -1149,6 +1242,7 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 
 				if (response.status >= 400) {
 					lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+					lastErrorWasTimeout = response.status === 504;
 					// 400/401/403: deterministic client/request error — return immediately;
 					// not a provider-health problem, so don't count toward the circuit.
 					if (FATAL_4XX.has(response.status)) {
@@ -1156,11 +1250,17 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 						break;
 					}
 					recordCBFailure(candidate.provider.id);
-					if (attempt < MAX_RETRIES) {
+					if (response.status !== 504 && attempt < MAX_RETRIES) {
 						const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 						console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 						await new Promise((r) => setTimeout(r, delay));
 						continue;
+					}
+					if (response.status === 504 && isLastCandidate && !isLastAttempt && execCtx) {
+						execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, modelId, ip,
+							{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+							{ errorType: 'timeout_error', errorMessage: lastError.slice(0, 300) },
+							0, 0, clientKeyName));
 					}
 					console.error(lastError);
 					break;
@@ -1170,28 +1270,40 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 				if (!isStream) recordCBSuccess(candidate.provider.id);
 				return response;
 			} catch (err) {
+				if (isClientAbortError(err) || clientSignal.aborted) {
+					return new Response(null, { status: 499 });
+				}
+				const timedOut = isTimeoutError(err);
 				const errMsg = err instanceof Error
 					? err.message
 					: typeof err === 'string'
 						? err
 						: JSON.stringify(err);
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
+				lastErrorWasTimeout = timedOut;
 				recordCBFailure(candidate.provider.id);
-				if (attempt < MAX_RETRIES) {
+				const willRetry = !timedOut && attempt < MAX_RETRIES;
+				if (willRetry) {
 					const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 					console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 					await new Promise((r) => setTimeout(r, delay));
 					continue;
 				}
 				console.error(lastError);
+				if (execCtx && isLastCandidate && !willRetry) {
+					execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, modelId, ip,
+						{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+						{ errorType: timedOut ? 'timeout_error' : 'failover_error', errorMessage: errMsg.slice(0, 300) },
+						0, 0, clientKeyName));
+				}
 				break;
 			}
 		}
 		if (fatalResponse) return fatalResponse;
 	}
 	return c.json(
-		{ error: { message: `All providers failed. Last error: ${lastError}`, code: 502 } },
-		502,
+		{ error: { message: `All providers failed. Last error: ${lastError}`, code: lastErrorWasTimeout ? 504 : 502 } },
+		lastErrorWasTimeout ? 504 : 502,
 		{ 'x-should-retry': 'true' },
 	);
 });

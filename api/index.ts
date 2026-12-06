@@ -62,6 +62,9 @@ function buildEnv(processEnv: Record<string, string | undefined>): Env {
 		ENCRYPTION_KEY: processEnv.ENCRYPTION_KEY || undefined,
 		OPENAI_API_KEY: processEnv.OPENAI_API_KEY || undefined,
 		VEGA_GOOGLE_TOOL_MODE: processEnv.VEGA_GOOGLE_TOOL_MODE || undefined,
+		UPSTREAM_CONNECT_TIMEOUT_MS: processEnv.UPSTREAM_CONNECT_TIMEOUT_MS || undefined,
+		UPSTREAM_IDLE_TIMEOUT_MS: processEnv.UPSTREAM_IDLE_TIMEOUT_MS || undefined,
+		UPSTREAM_NONSTREAM_TIMEOUT_MS: processEnv.UPSTREAM_NONSTREAM_TIMEOUT_MS || undefined,
 		// On Vercel the engine is always Neon — a NeonDBClient backs `env.DB`, so
 		// force the detected engine (and the Postgres schema path) regardless of
 		// any stray `DATABASE` override.

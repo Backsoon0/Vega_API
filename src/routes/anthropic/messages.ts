@@ -18,6 +18,19 @@ import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
 import { toJsonErrorBody } from '../../upstream-errors.js';
 import { getClientIp } from '../../request-util.js';
+import {
+	getUpstreamTimeouts,
+	createUpstreamTimeout,
+	readWithIdleTimeout,
+	isTimeoutError,
+	isClientAbortError,
+} from '../../upstream-timeout.js';
+import {
+	normalizeGoogleOpenAIThinking,
+	ThoughtTagStreamParser,
+	normalizeStreamDeltaReasoning,
+	normalizeMessageReasoning,
+} from '../../google-thinking.js';
 
 export const anthropicMessagesRoutes = new Hono<{ Bindings: Env }>();
 
@@ -216,12 +229,20 @@ async function handleAnthropicDirectStream(
 	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
 	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
 
-	const upstreamBody = anthropicToOpenAI(body);
+	let upstreamBody = anthropicToOpenAI(body);
 	upstreamBody.stream = true;
 	(upstreamBody as any).model = rawModelId;
+	if (body.thinking && typeof body.thinking === 'object') {
+		upstreamBody.thinking = body.thinking;
+	}
 
 	const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-	const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+	const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+	const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+	const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
+	if (isGoogleCompat) {
+		upstreamBody = normalizeGoogleOpenAIThinking(upstreamBody, rawModelId);
+	}
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	const authHeaders: Record<string, string> = isGoogleStudio
@@ -230,20 +251,21 @@ async function handleAnthropicDirectStream(
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-	// Connect timeout: covers TCP + TLS + waiting for response headers. Some
-	// providers (Aliyun MaaS dedicated instances) queue requests while busy and
-	// delay response headers well beyond TCP/TLS time, so this must tolerate
-	// slow header arrival — 60s. Cancelled once fetch resolves so streaming
-	// body reads are NOT affected. clientSignal still aborts immediately when
-	// the client disconnects.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
-	const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: authHeaders,
-		body: JSON.stringify(upstreamBody),
-		signal: anySignal(connectController.signal, clientSignal),
-	}).finally(() => clearTimeout(connectTimer));
+	const timeouts = getUpstreamTimeouts(env);
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'connect');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+			method: 'POST',
+			headers: authHeaders,
+			body: JSON.stringify(upstreamBody),
+			signal: anySignal(connectTimeout.controller.signal, clientSignal),
+		});
+	} catch (err) {
+		throw connectTimeout.classifyError(err, clientSignal);
+	} finally {
+		connectTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -266,7 +288,7 @@ async function handleAnthropicDirectStream(
 
 	try {
 		while (true) {
-			const { done, value } = await reader.read();
+			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
 			if (done) break;
 			prefetchBuf += decoder.decode(value, { stream: true });
 
@@ -390,6 +412,8 @@ async function handleAnthropicDirectStream(
 			}, HEARTBEAT_MS);
 
 			let buf = prefetchBuf;
+			let firstDrain = true;
+			const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
 			// Emit message_start
 			controller.enqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify({
@@ -398,16 +422,14 @@ async function handleAnthropicDirectStream(
 
 			try {
 				while (true) {
-					// Idle timeout: if no data for 60s, upstream likely dead — abort
-					const { done, value } = await Promise.race([
-						reader.read(),
-						new Promise<never>((_, reject) =>
-							setTimeout(() => reject(new Error('Stream idle timeout: no data for 60s')), 60_000)
-						),
-					]);
-					if (done) break;
-					lastActivity = Date.now();
-					buf += decoder.decode(value, { stream: true });
+					if (firstDrain) {
+						firstDrain = false;
+					} else {
+						const { done, value } = await readWithIdleTimeout(reader, timeouts.idleTimeoutMs, 'idle');
+						if (done) break;
+						lastActivity = Date.now();
+						buf += decoder.decode(value, { stream: true });
+					}
 
 					let nl: number;
 					while ((nl = buf.indexOf('\n')) >= 0) {
@@ -473,24 +495,38 @@ async function handleAnthropicDirectStream(
 							continue;
 						}
 
-							// Reasoning deltas → Anthropic thinking block (never merged into text)
-							const rc = delta?.reasoning_content;
-							if (rc != null && rc !== '') {
-								if (openBlockType !== 'thinking') openBlock(controller, 'thinking');
-								controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-									type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: rc },
-								})}\n\n`));
-							}
-
-							// Content deltas → text block
-							const ct = delta?.content;
-							if (ct != null && ct !== '') {
-								if (openBlockType !== 'text') openBlock(controller, 'text');
-								controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-									type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: ct },
-								})}\n\n`));
+							// Normalize Gemini/reasoning deltas → Anthropic thinking & text blocks
+							if (delta && typeof delta === 'object') {
+								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+								if (norm.reasoning) {
+									if (openBlockType !== 'thinking') openBlock(controller, 'thinking');
+									controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+										type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: norm.reasoning },
+									})}\n\n`));
+								}
+								if (norm.content) {
+									if (openBlockType !== 'text') openBlock(controller, 'text');
+									controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+										type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: norm.content },
+									})}\n\n`));
+								}
 							}
 						} catch { /* skip */ }
+					}
+				}
+				if (tagParser && !streamError) {
+					const tail = tagParser.flush();
+					if (tail.reasoning) {
+						if (openBlockType !== 'thinking') openBlock(controller, 'thinking');
+						controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+							type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: tail.reasoning },
+						})}\n\n`));
+					}
+					if (tail.content) {
+						if (openBlockType !== 'text') openBlock(controller, 'text');
+						controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+							type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: tail.content },
+						})}\n\n`));
 					}
 				}
 				// Stream ended: flush any finish event still held for a usage chunk.
@@ -501,10 +537,13 @@ async function handleAnthropicDirectStream(
 			} finally {
 				clearInterval(heartbeatTimer);
 				reader.releaseLock();
-				if (execCtx) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-					{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
-					streamError ? { errorType: 'stream_error', errorMessage: streamErrorMsg.slice(0, 300) } : {},
-					0, 0, clientKeyName));
+				if (execCtx) {
+					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
+					execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
+						{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
+						streamError ? { errorType: errType, errorMessage: streamErrorMsg.slice(0, 300) } : {},
+						0, 0, clientKeyName));
+				}
 				// Circuit breaker: only count as success when the stream completed cleanly.
 				if (!streamError) recordCBSuccess(provider.provider.id);
 				controller.close();
@@ -539,7 +578,13 @@ async function handleAnthropicDirectNonStream(
 	(upstreamBody as any).model = rawModelId;
 
 	const isGoogleStudio = baseUrl.includes('generativelanguage.googleapis.com');
-	const isVertexApiKey = baseUrl.includes('aiplatform.googleapis.com') && apiKey && apiKey.length < 200;
+	const isVertexOpenAI = baseUrl.includes('aiplatform.googleapis.com');
+	const isVertexApiKey = isVertexOpenAI && apiKey && apiKey.length < 200;
+	const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
+	if (body.thinking && typeof body.thinking === 'object') {
+		upstreamBody.thinking = body.thinking;
+	}
+	const finalUpstreamBody = isGoogleCompat ? normalizeGoogleOpenAIThinking(upstreamBody, rawModelId) : upstreamBody;
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	const authHeaders: Record<string, string> = isGoogleStudio
@@ -548,12 +593,21 @@ async function handleAnthropicDirectNonStream(
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
 			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
 
-	const upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
-		method: 'POST',
-		headers: authHeaders,
-		body: JSON.stringify(upstreamBody),
-		signal: anySignal(AbortSignal.timeout(120_000), clientSignal),
-	});
+	const timeouts = getUpstreamTimeouts(env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(`${baseUrl}/chat/completions`, {
+			method: 'POST',
+			headers: authHeaders,
+			body: JSON.stringify(finalUpstreamBody),
+			signal: anySignal(responseTimeout.controller.signal, clientSignal),
+		});
+	} catch (err) {
+		throw responseTimeout.classifyError(err, clientSignal);
+	} finally {
+		responseTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
@@ -575,10 +629,14 @@ async function handleAnthropicDirectNonStream(
 		true, Date.now() - startMs, requestId, false, {}, 0, 0, clientKeyName));
 
 	const sr = mapStopReasonOpenAI(choice?.finish_reason || 'stop');
+	const normalized = normalizeMessageReasoning(msg, isGoogleCompat);
+	const contentBlocks: Array<Record<string, unknown>> = [];
+	if (normalized.reasoning) contentBlocks.push({ type: 'thinking', thinking: normalized.reasoning });
+	contentBlocks.push({ type: 'text', text: normalized.content || '' });
 
 	return new Response(JSON.stringify({
 		id: generateMessageId(), type: 'message', role: 'assistant',
-		content: [{ type: 'text', text: msg.content || '' }],
+		content: contentBlocks,
 		model: rawModelId, stop_reason: sr, stop_sequence: null,
 		usage: { input_tokens: usage.prompt_tokens || 0, output_tokens: usage.completion_tokens || 0 },
 	}), { status: 200, headers: { 'Content-Type': 'application/json', 'x-request-id': requestId, 'anthropic-version': '2023-06-01' } });
@@ -602,12 +660,8 @@ async function handleAnthropicStream(
 	const model = createModelFromProvider(provider.provider, provider.matchedModel);
 	const { messages, system } = anthropicToAISDK(body);
 
-	// Connect timeout: covers TCP + TLS + response headers. Mirrors the direct
-	// passthrough path above — 60s because busy upstreams (Aliyun MaaS queueing)
-	// delay response headers beyond TCP/TLS time. Cancelled on first chunk so
-	// streaming body reads are NOT affected.
-	const connectController = new AbortController();
-	const connectTimer = setTimeout(() => connectController.abort(), 60_000);
+	const timeouts = getUpstreamTimeouts(env);
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'first_chunk');
 
 	const result = streamText({
 		model,
@@ -618,7 +672,7 @@ async function handleAnthropicStream(
 		topP: body.top_p as number | undefined,
 		stopSequences: body.stop_sequences as string[] | undefined,
 		headers: buildExtraBodyHeaders(body),
-		abortSignal: anySignal(connectController.signal, clientSignal),
+		abortSignal: anySignal(connectTimeout.controller.signal, clientSignal),
 	});
 
 	// Prefetch first part from AI SDK stream to detect early errors (rate limits, quota).
@@ -629,7 +683,7 @@ async function handleAnthropicStream(
 
 	try {
 		const { value, done } = await streamIterator.next();
-		clearTimeout(connectTimer); // Connected successfully — cancel timeout
+		connectTimeout.clear(); // Connected successfully — cancel timeout
 		if (!done && value) {
 			firstPart = value;
 			if (value.type === 'error') {
@@ -641,14 +695,8 @@ async function handleAnthropicStream(
 			}
 		}
 	} catch (err) {
-		clearTimeout(connectTimer); // Timeout fired or connection error
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw err;
+		connectTimeout.clear(); // Timeout fired or connection error
+		throw connectTimeout.classifyError(err, clientSignal);
 	}
 
 	if (prefetchError) {
@@ -964,6 +1012,8 @@ async function handleAnthropicNonStream(
 	const model = createModelFromProvider(provider.provider, provider.matchedModel);
 	const { messages, system } = anthropicToAISDK(body);
 
+	const timeouts = getUpstreamTimeouts(env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
 	const result = await generateText({
 		model,
 		messages: messages as any,
@@ -973,21 +1023,15 @@ async function handleAnthropicNonStream(
 		topP: body.top_p as number | undefined,
 		stopSequences: body.stop_sequences as string[] | undefined,
 		headers: buildExtraBodyHeaders(body),
-		abortSignal: anySignal(AbortSignal.timeout(120_000), clientSignal),
+		abortSignal: anySignal(responseTimeout.controller.signal, clientSignal),
 	}).catch((err) => {
-		const msg = err instanceof Error ? err.message : String(err);
+		const classified = responseTimeout.classifyError(err, clientSignal);
+		const msg = classified instanceof Error ? classified.message : String(classified);
 		if (/empty assistant|no content generated/i.test(msg)) {
 			return null;
 		}
-		// Record usage only on the final attempt to avoid double-counting on retry/failover.
-		if (isLastAttempt && execCtx) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, false,
-				{ errorType: 'upstream_error', errorMessage: msg.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw err;
-	});
+		throw classified;
+	}).finally(() => responseTimeout.clear());
 
 	if (!result) {
 		return new Response(JSON.stringify({
@@ -1151,6 +1195,7 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 	const failoverEnabled = await getFailoverEnabled(c.env);
 	const tryCandidates = failoverEnabled ? candidates : [candidates[0]];
 	let lastError = '';
+	let lastErrorWasTimeout = false;
 	let fatalResponse: Response | null = null;
 	for (const candidate of tryCandidates) {
 		// Circuit breaker: skip providers that have failed repeatedly
@@ -1159,10 +1204,11 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 			continue;
 		}
 
+		const isLastCandidate = candidate === tryCandidates[tryCandidates.length - 1];
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			// Usage is only recorded for the final attempt of the final candidate
 			// (retried/failover failures must not inflate usage counts).
-			const isLastAttempt = attempt === MAX_RETRIES && candidate === tryCandidates[tryCandidates.length - 1];
+			const isLastAttempt = attempt === MAX_RETRIES && isLastCandidate;
 			try {
 				const type = candidate.provider.type;
 				const useDirect = type === 'openai' || type === 'google_ai_studio' || type === 'vertex_ai';
@@ -1200,19 +1246,26 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 
 				if (response.status >= 400) {
 					lastError = `Provider ${candidate.provider.id}: HTTP ${response.status}`;
+					lastErrorWasTimeout = response.status === 504;
 					// 400/401/403: deterministic client/request error — return immediately;
 					// not a provider-health problem, so don't count toward the circuit.
 					if (FATAL_4XX.has(response.status)) {
 						fatalResponse = response;
 						break;
 					}
-					// 5xx or 429 (rate limit): server error — retry with backoff
+					// 5xx or 429 (rate limit): server error — retry with backoff (except 504 timeout)
 					recordCBFailure(candidate.provider.id);
-					if (attempt < MAX_RETRIES) {
+					if (response.status !== 504 && attempt < MAX_RETRIES) {
 						const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 						console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 						await new Promise((r) => setTimeout(r, delay));
 						continue;
+					}
+					if (response.status === 504 && isLastCandidate && !isLastAttempt && execCtx) {
+						execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, rawModelId, ip,
+							{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+							{ errorType: 'timeout_error', errorMessage: lastError.slice(0, 300) },
+							0, 0, clientKeyName));
 					}
 					console.error(lastError);
 					break;
@@ -1222,21 +1275,33 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 				if (!isStream) recordCBSuccess(candidate.provider.id);
 				return response;
 			} catch (err) {
+				if (isClientAbortError(err) || clientSignal.aborted) {
+					return new Response(null, { status: 499 });
+				}
+				const timedOut = isTimeoutError(err);
 				const errMsg = err instanceof Error
 					? err.message
 					: typeof err === 'string'
 						? err
 						: JSON.stringify(err);
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
+				lastErrorWasTimeout = timedOut;
 				recordCBFailure(candidate.provider.id);
-				// Retry on transient network errors / stream prefetch failures
-				if (attempt < MAX_RETRIES) {
+				// Skip same-provider retries on timeout; retry on transient network/prefetch errors.
+				const willRetry = !timedOut && attempt < MAX_RETRIES;
+				if (willRetry) {
 					const delay = BASE_RETRY_DELAY_MS * Math.pow(2, attempt) + Math.random() * 100;
 					console.error(`${lastError} — retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${MAX_RETRIES + 1})`);
 					await new Promise((r) => setTimeout(r, delay));
 					continue;
 				}
 				console.error(lastError);
+				if (execCtx && isLastCandidate && !willRetry) {
+					execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, rawModelId, ip,
+						{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+						{ errorType: timedOut ? 'timeout_error' : 'failover_error', errorMessage: errMsg.slice(0, 300) },
+						0, 0, clientKeyName));
+				}
 				break;
 			}
 		}
@@ -1248,10 +1313,10 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 			type: 'error',
 			error: {
 				message: `All providers failed. Last error: ${lastError}`,
-				type: 'api_error',
+				type: lastErrorWasTimeout ? 'timeout_error' : 'api_error',
 			},
 		},
-		502,
+		lastErrorWasTimeout ? 504 : 502,
 		{ 'x-should-retry': 'true' },
 	);
 });
