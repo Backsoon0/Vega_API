@@ -19,6 +19,9 @@ import { getProvider } from '../../config.js';
 import { createModelFromProvider } from '../../ai-providers.js';
 import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
 import { PROVIDER_HANDLERS, withTimeout } from '../../router.js';
+import { anySignal } from '../../request-util.js';
+import { getUpstreamTimeouts, createUpstreamTimeout } from '../../upstream-timeout.js';
+import { normalizeOpenAIBaseUrl } from '../v1/upstream-util.js';
 import {
 	normalizeGoogleOpenAIThinking,
 	ThoughtTagStreamParser,
@@ -27,6 +30,8 @@ import {
 } from '../../google-thinking.js';
 
 export const adminPlaygroundRoutes = new Hono<{ Bindings: Env }>();
+
+const encoder = new TextEncoder();
 
 // ---- Types ----
 
@@ -45,21 +50,37 @@ interface PlaygroundRequest {
 // ---- Helpers ----
 
 function convertMessages(msgs: PlaygroundRequest['messages']): ChatMessage[] {
-	return msgs.map((m) => ({
-		role: m.role === 'developer' ? 'system' : m.role,
-		content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
-	}));
+	const out: ChatMessage[] = [];
+	for (const m of msgs) {
+		if (!m || typeof m !== 'object') continue;
+		const role = typeof m.role === 'string' ? (m.role === 'developer' ? 'system' : m.role) : 'user';
+		const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+		out.push({ role, content });
+	}
+	return out;
 }
 
+/** Extract ALL system/developer messages and join them so Anthropic never sees stray system roles. */
 function extractSystem(messages: ChatMessage[]): string | undefined {
-	const idx = messages.findIndex((m) => m.role === 'system' || m.role === 'developer');
-	if (idx >= 0) return messages.splice(idx, 1)[0].content;
-	return undefined;
+	const parts: string[] = [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role === 'system' || messages[i].role === 'developer') {
+			parts.unshift(messages.splice(i, 1)[0].content);
+		}
+	}
+	return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
 function encodeLine(obj: Record<string, unknown>): Uint8Array {
-	const enc = new TextEncoder();
-	return enc.encode(JSON.stringify(obj) + '\n');
+	return encoder.encode(JSON.stringify(obj) + '\n');
+}
+
+function safeUpstreamErrorStatus(status: number): 400 | 403 | 404 | 429 | 502 | 503 {
+	if (status === 400 || status === 403 || status === 404 || status === 429 || status === 503) {
+		return status;
+	}
+	// Never forward upstream 401 as an admin 401 (would trigger admin auto-logout!).
+	return 502;
 }
 
 // ---- Models endpoint ----
@@ -92,10 +113,16 @@ adminPlaygroundRoutes.get('/playground/models/:providerId', async (c: Context<{ 
 
 // ---- Chat route ----
 adminPlaygroundRoutes.post('/playground/chat', async (c: Context<{ Bindings: Env }>) => {
-	const body: PlaygroundRequest = await c.req.json().catch(() => null);
-	if (!body) return c.json({ error: 'Invalid JSON' }, 400);
-	if (!body.providerId) return c.json({ error: 'providerId is required' }, 400);
-	if (!body.model) return c.json({ error: 'model is required' }, 400);
+	const body: PlaygroundRequest | null = await c.req.json().catch(() => null);
+	if (!body || typeof body !== 'object' || Array.isArray(body)) {
+		return c.json({ error: 'Invalid JSON' }, 400);
+	}
+	if (!body.providerId || typeof body.providerId !== 'string') {
+		return c.json({ error: 'providerId is required' }, 400);
+	}
+	if (!body.model || typeof body.model !== 'string' || !body.model.trim()) {
+		return c.json({ error: 'model is required' }, 400);
+	}
 	if (!Array.isArray(body.messages) || !body.messages.length) {
 		return c.json({ error: 'messages array is required' }, 400);
 	}
@@ -104,21 +131,27 @@ adminPlaygroundRoutes.post('/playground/chat', async (c: Context<{ Bindings: Env
 	if (!provider) return c.json({ error: `Provider not found: ${body.providerId}` }, 404);
 	if (!provider.enabled) return c.json({ error: 'Provider is disabled' }, 400);
 
-	const modelId = String(body.model).trim();
+	const modelId = body.model.trim();
 	const messages = convertMessages(body.messages);
+	if (!messages.length) return c.json({ error: 'messages array contains no valid messages' }, 400);
 	const system = extractSystem(messages);
 	const isStream = body.stream !== false;
 
-	// Anthropic uses AI SDK; OpenAI/Google/Vertex use direct fetch
-	if (provider.type === 'anthropic') {
-		return isStream
-			? handleAnthropicStream(provider, modelId, messages, system)
-			: handleAnthropicNonStream(c, provider, modelId, messages, system);
-	}
+	try {
+		// Anthropic uses AI SDK; OpenAI/Google/Vertex use direct fetch
+		if (provider.type === 'anthropic') {
+			return isStream
+				? await handleAnthropicStream(c, provider, modelId, messages, system)
+				: await handleAnthropicNonStream(c, provider, modelId, messages, system);
+		}
 
-	return isStream
-		? handleDirectStream(c, provider, modelId, messages, system)
-		: handleDirectNonStream(c, provider, modelId, messages, system);
+		return isStream
+			? await handleDirectStream(c, provider, modelId, messages, system)
+			: await handleDirectNonStream(c, provider, modelId, messages, system);
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return c.json({ error: msg }, 502);
+	}
 });
 
 // ---- Direct fetch handlers (OpenAI / Google AI Studio / Vertex AI) ----
@@ -135,24 +168,17 @@ async function buildDirectRequest(
 
 	switch (provider.type) {
 		case 'google_ai_studio':
+			if (!provider.config.apiKey) throw new Error('Google AI Studio apiKey is not configured');
 			baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai';
 			modelId = inModelId.replace(/^(google\/|models\/)+/, '');
-			// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
-			// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
-			// Send both headers for compatibility with either auth scheme.
 			headers['Authorization'] = `Bearer ${provider.config.apiKey}`;
 			headers['x-goog-api-key'] = provider.config.apiKey;
 			break;
 		case 'vertex_ai': {
 			const cfg = provider.config;
+			if (!cfg.projectId) throw new Error('Vertex AI projectId is not configured');
 			const loc = cfg.location || 'global';
 			baseUrl = `https://aiplatform.googleapis.com/v1/projects/${cfg.projectId}/locations/${loc}/endpoints/openapi`;
-			// The Vertex OpenAI-compat endpoint requires the model in
-			// `<publisher>/<model>` form (e.g. `google/gemini-3-flash-preview`).
-			// A bare model id (as returned by the live model list) yields
-			// HTTP 400 "Malformed publisher model ... expected '<publisher>/<model>'".
-			// Mirror the /v1 + /v1beta direct paths: prepend the `google/` publisher
-			// prefix when it isn't already present.
 			modelId = inModelId.startsWith('google/') || inModelId.startsWith('publishers/')
 				? inModelId
 				: 'google/' + inModelId;
@@ -166,10 +192,8 @@ async function buildDirectRequest(
 			break;
 		}
 		default: {
-			baseUrl = provider.config.baseUrl || 'https://api.openai.com/v1';
-			if (!baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) {
-				baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
-			}
+			if (!provider.config.apiKey) throw new Error('OpenAI apiKey is not configured');
+			baseUrl = normalizeOpenAIBaseUrl(provider.config.baseUrl);
 			headers['Authorization'] = `Bearer ${provider.config.apiKey}`;
 			break;
 		}
@@ -198,30 +222,86 @@ async function handleDirectStream(
 ): Promise<Response> {
 	const { url, headers, body: reqBody } = await buildDirectRequest(provider, modelId, messages, system);
 	reqBody.stream = true;
+	reqBody.stream_options = { include_usage: true };
 
-	const upstreamResponse = await fetch(url, {
-		method: 'POST',
-		headers,
-		body: JSON.stringify(reqBody),
-	});
+	const timeouts = getUpstreamTimeouts(c.env);
+	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'connect');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(url, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify(reqBody),
+			signal: anySignal(connectTimeout.controller.signal, c.req.raw.signal),
+		});
+	} catch (err) {
+		throw connectTimeout.classifyError(err, c.req.raw.signal);
+	} finally {
+		connectTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
-		return c.json({ error: `Upstream error ${upstreamResponse.status}: ${errText.slice(0, 500)}` }, upstreamResponse.status as any);
+		return c.json(
+			{ error: `Upstream error ${upstreamResponse.status}: ${errText.slice(0, 500)}` },
+			safeUpstreamErrorStatus(upstreamResponse.status),
+		);
+	}
+
+	if (!upstreamResponse.body) {
+		return c.json({ error: 'Upstream returned an empty response body' }, 502);
 	}
 
 	const decoder = new TextDecoder();
 	const isGoogleCompat = provider.type === 'google_ai_studio' || provider.type === 'vertex_ai';
 	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
+	const reader = upstreamResponse.body.getReader();
+	let cancelled = false;
 
-		const stream = new ReadableStream({
-			async start(controller) {
-				const reader = upstreamResponse.body!.getReader();
-				let buf = '';
-				let lastUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | null = null;
+	const processLine = (
+		line: string,
+		controller: ReadableStreamDefaultController<Uint8Array>,
+		setUsage: (u: { promptTokens: number; completionTokens: number; totalTokens: number }) => void,
+	) => {
+		if (!line.startsWith('data:')) return;
+		const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+		if (!json || json === '[DONE]') return;
+		try {
+			const parsed = JSON.parse(json);
+			if (parsed?.error) {
+				controller.enqueue(encodeLine({ type: 'error', message: parsed.error.message || 'Unknown error' }));
+				return;
+			}
+			const delta = parsed?.choices?.[0]?.delta;
+			if (delta && typeof delta === 'object') {
+				const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+				if (norm.reasoning) {
+					controller.enqueue(encodeLine({ type: 'reasoning-delta', text: norm.reasoning }));
+				}
+				if (norm.content) {
+					controller.enqueue(encodeLine({ type: 'text-delta', text: norm.content }));
+				}
+			}
+			if (parsed?.usage) {
+				setUsage({
+					promptTokens: parsed.usage.prompt_tokens || 0,
+					completionTokens: parsed.usage.completion_tokens || 0,
+					totalTokens: parsed.usage.total_tokens || 0,
+				});
+			}
+		} catch { /* ignore parse errors */ }
+	};
 
-				try {
-				while (true) {
+	const stream = new ReadableStream({
+		async start(controller) {
+			let buf = '';
+			let lastUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | null = null;
+			const setUsage = (u: { promptTokens: number; completionTokens: number; totalTokens: number }) => {
+				lastUsage = u;
+			};
+
+			try {
+				while (!cancelled) {
 					const { done, value } = await reader.read();
 					if (done) break;
 					buf += decoder.decode(value, { stream: true });
@@ -230,53 +310,41 @@ async function handleDirectStream(
 					while ((nl = buf.indexOf('\n')) >= 0) {
 						const line = buf.slice(0, nl);
 						buf = buf.slice(nl + 1);
-						if (!line.startsWith('data:')) continue;
-
-						const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-						if (json === '[DONE]') continue;
-
-						try {
-							const parsed = JSON.parse(json);
-							if (parsed?.error) {
-								controller.enqueue(encodeLine({ type: 'error', message: parsed.error.message || 'Unknown error' }));
-								continue;
-							}
-							const delta = parsed?.choices?.[0]?.delta;
-							if (delta && typeof delta === 'object') {
-								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
-								if (norm.reasoning) {
-									controller.enqueue(encodeLine({ type: 'reasoning-delta', text: norm.reasoning }));
-								}
-								if (norm.content) {
-									controller.enqueue(encodeLine({ type: 'text-delta', text: norm.content }));
-								}
-							}
-							if (parsed?.usage) {
-								lastUsage = {
-									promptTokens: parsed.usage.prompt_tokens || 0,
-									completionTokens: parsed.usage.completion_tokens || 0,
-									totalTokens: parsed.usage.total_tokens || 0,
-								};
-							}
-						} catch { /* ignore parse errors */ }
+						if (!cancelled) processLine(line, controller, setUsage);
 					}
 				}
-				if (tagParser) {
+				// Flush remaining UTF-8 bytes & final line without trailing newline
+				buf += decoder.decode();
+				if (buf.trim() && !cancelled) {
+					processLine(buf, controller, setUsage);
+				}
+				if (tagParser && !cancelled) {
 					const tail = tagParser.flush();
 					if (tail.reasoning) controller.enqueue(encodeLine({ type: 'reasoning-delta', text: tail.reasoning }));
 					if (tail.content) controller.enqueue(encodeLine({ type: 'text-delta', text: tail.content }));
 				}
 			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				controller.enqueue(encodeLine({ type: 'error', message: msg }));
+				if (!cancelled) {
+					const msg = err instanceof Error ? err.message : String(err);
+					try { controller.enqueue(encodeLine({ type: 'error', message: msg })); } catch { /* closed */ }
+				}
 			} finally {
-				reader.releaseLock();
-				controller.enqueue(encodeLine({
-					type: 'done',
-					usage: lastUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-				}));
-				controller.close();
+				await reader.cancel().catch(() => {});
+				try { reader.releaseLock(); } catch { /* ignore */ }
+				if (!cancelled) {
+					try {
+						controller.enqueue(encodeLine({
+							type: 'done',
+							usage: lastUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+						}));
+						controller.close();
+					} catch { /* already closed */ }
+				}
 			}
+		},
+		cancel() {
+			cancelled = true;
+			reader.cancel().catch(() => {});
 		},
 	});
 
@@ -295,18 +363,34 @@ async function handleDirectNonStream(
 ): Promise<Response> {
 	const { url, headers, body: reqBody } = await buildDirectRequest(provider, modelId, messages, system);
 
-	const upstreamResponse = await fetch(url, {
-		method: 'POST',
-		headers,
-		body: JSON.stringify(reqBody),
-	});
+	const timeouts = getUpstreamTimeouts(c.env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+	let upstreamResponse: Response;
+	try {
+		upstreamResponse = await fetch(url, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify(reqBody),
+			signal: anySignal(responseTimeout.controller.signal, c.req.raw.signal),
+		});
+	} catch (err) {
+		throw responseTimeout.classifyError(err, c.req.raw.signal);
+	} finally {
+		responseTimeout.clear();
+	}
 
 	if (!upstreamResponse.ok) {
 		const errText = await upstreamResponse.text().catch(() => '');
-		return c.json({ error: `Upstream error ${upstreamResponse.status}: ${errText.slice(0, 500)}` }, upstreamResponse.status as any);
+		return c.json(
+			{ error: `Upstream error ${upstreamResponse.status}: ${errText.slice(0, 500)}` },
+			safeUpstreamErrorStatus(upstreamResponse.status),
+		);
 	}
 
-	const data: any = await upstreamResponse.json();
+	const data: any = await upstreamResponse.json().catch(() => null);
+	if (!data || typeof data !== 'object') {
+		return c.json({ error: 'Upstream returned a non-JSON response' }, 502);
+	}
 	const choice = data.choices?.[0];
 	const msg = choice?.message || {};
 	const usage = data.usage || {};
@@ -327,17 +411,21 @@ async function handleDirectNonStream(
 // ---- Anthropic AI SDK handlers ----
 
 async function handleAnthropicStream(
+	c: Context<{ Bindings: Env }>,
 	provider: Provider,
 	modelId: string,
 	messages: ChatMessage[],
 	system: string | undefined,
 ): Promise<Response> {
 	const model = createModelFromProvider(provider, modelId);
+	const abortController = new AbortController();
+	let cancelled = false;
 
 	const result = streamText({
 		model,
 		messages: messages as any,
 		system,
+		abortSignal: anySignal(abortController.signal, c.req.raw.signal),
 	});
 
 	let lastUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | null = null;
@@ -346,6 +434,7 @@ async function handleAnthropicStream(
 		async start(controller) {
 			try {
 				for await (const part of result.fullStream) {
+					if (cancelled) break;
 					switch (part.type) {
 						case 'text-delta':
 							controller.enqueue(encodeLine({ type: 'text-delta', text: part.text }));
@@ -368,15 +457,25 @@ async function handleAnthropicStream(
 					}
 				}
 			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				controller.enqueue(encodeLine({ type: 'error', message: msg }));
+				if (!cancelled) {
+					const msg = err instanceof Error ? err.message : String(err);
+					try { controller.enqueue(encodeLine({ type: 'error', message: msg })); } catch { /* closed */ }
+				}
 			} finally {
-				controller.enqueue(encodeLine({
-					type: 'done',
-					usage: lastUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-				}));
-				controller.close();
+				if (!cancelled) {
+					try {
+						controller.enqueue(encodeLine({
+							type: 'done',
+							usage: lastUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+						}));
+						controller.close();
+					} catch { /* already closed */ }
+				}
 			}
+		},
+		cancel() {
+			cancelled = true;
+			abortController.abort();
 		},
 	});
 
@@ -394,16 +493,22 @@ async function handleAnthropicNonStream(
 	system: string | undefined,
 ): Promise<Response> {
 	const model = createModelFromProvider(provider, modelId);
+	const timeouts = getUpstreamTimeouts(c.env);
+	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
 
 	const result = await generateText({
 		model,
 		messages: messages as any,
 		system,
-	}).catch((err) => {
-		const msg = err instanceof Error ? err.message : String(err);
-		if (/empty assistant|no content generated/i.test(msg)) return null;
-		throw err;
-	});
+		abortSignal: anySignal(responseTimeout.controller.signal, c.req.raw.signal),
+	})
+		.catch((err) => {
+			const classified = responseTimeout.classifyError(err, c.req.raw.signal);
+			const msg = classified instanceof Error ? classified.message : String(classified);
+			if (/empty assistant|no content generated/i.test(msg)) return null;
+			throw classified;
+		})
+		.finally(() => responseTimeout.clear());
 
 	if (!result) {
 		return c.json({

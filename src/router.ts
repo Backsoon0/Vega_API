@@ -4,7 +4,7 @@
 import type { Env, Provider, Model, ProviderHandler } from './types.js';
 import { listProviders, getFailoverEnabled, getConfigVersion, invalidateConfigCache } from './config.js';
 import { getCircuitState } from './circuit-breaker.js';
-import { resolveAlias, invalidateAliasCache } from './aliases.js';
+import { resolveAliasWithProvider, invalidateAliasCache } from './aliases.js';
 import * as VertexProvider from './providers/vertex.js';
 import * as AiStudioProvider from './providers/ai-studio.js';
 import * as OpenAIProvider from './providers/openai.js';
@@ -193,18 +193,32 @@ export async function getAggregatedModels(env: Env): Promise<Model[]> {
  * admin route topology (getRouteTopology uses the full aggregated list).
  */
 export async function getPublicModels(env: Env): Promise<Model[]> {
-	const [models, providers] = await Promise.all([
+	const [models, providers, modelProviders] = await Promise.all([
 		getAggregatedModels(env),
 		loadProviders(env),
+		getModelProviders(env),
 	]);
 
-	const hidden = new Set<string>();
-	for (const p of providers) {
-		for (const m of p.hiddenModels || []) hidden.add(m);
+	const enabledProviders = providers.filter((p) => p.enabled);
+	const hiddenByProvider = new Map<string, Set<string>>();
+	let hasAnyHidden = false;
+	for (const p of enabledProviders) {
+		if (p.hiddenModels && p.hiddenModels.length > 0) {
+			hiddenByProvider.set(p.id, new Set(p.hiddenModels));
+			hasAnyHidden = true;
+		}
 	}
-	if (hidden.size === 0) return models;
+	if (!hasAnyHidden) return models;
 
-	return models.filter((m) => !hidden.has(m.id));
+	// A model is hidden from public lists only if EVERY enabled provider serving it
+	// hides it (so a disabled or secondary provider hiding a model never hides it
+	// for another enabled provider that publicly serves it).
+	return models.filter((m) => {
+		const pids = modelProviders.get(m.id);
+		const servingIds = pids && pids.length > 0 ? pids : (m._providerId ? [m._providerId] : []);
+		if (servingIds.length === 0) return true;
+		return servingIds.some((pid) => !hiddenByProvider.get(pid)?.has(m.id));
+	});
 }
 export interface ProviderMatch {
 	provider: Provider;
@@ -223,18 +237,20 @@ export async function findProviderForModel(
 	modelId: string,
 ): Promise<ProviderMatch[]> {
 	// Feature 1: resolve model alias / redirect FIRST so all dialects see the
-	// target model. On a runaway cycle (shouldn't happen — guarded at write time)
-	// we fall back to the original name rather than failing the request.
+	// target model (and enforce optional providerId lock if configured).
 	let resolvedModel = modelId;
+	let lockedProviderId: string | null = null;
 	try {
-		resolvedModel = await resolveAlias(env, modelId);
+		const resolved = await resolveAliasWithProvider(env, modelId);
+		resolvedModel = resolved.model;
+		lockedProviderId = resolved.providerId;
 	} catch (err) {
 		console.error(`Alias resolution error for "${modelId}":`, (err as Error).message);
 	}
 
 	const providers = await loadProviders(env);
 	const enabled = providers
-		.filter((p) => p.enabled)
+		.filter((p) => p.enabled && (!lockedProviderId || p.id === lockedProviderId))
 		.sort((a, b) => (b.weight || 1) - (a.weight || 1));
 	if (!enabled.length) return [];
 

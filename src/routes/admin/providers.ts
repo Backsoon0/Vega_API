@@ -9,6 +9,7 @@ import {
 	getProviderMasked,
 	saveProvider,
 	deleteProvider,
+	ConflictError,
 } from '../../config.js';
 import { PROVIDER_TEMPLATES } from '../../provider-templates.js';
 
@@ -25,14 +26,17 @@ adminProviderRoutes.get('/providers', async (c: Context<{ Bindings: Env }>) => {
 	return c.json(providers);
 });
 
-// POST /admin/providers — Create provider
+// POST /admin/providers — Create provider (rejects duplicate ID with 409)
 adminProviderRoutes.post('/providers', async (c: Context<{ Bindings: Env }>) => {
 	const body = await c.req.json().catch(() => null);
 	if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Invalid JSON' }, 400);
 	try {
-		const record = await saveProvider(c.env, body);
+		const record = await saveProvider(c.env, body, { createOnly: true });
 		return c.json(record, 201);
 	} catch (err) {
+		if (err instanceof ConflictError) {
+			return c.json({ error: err.message }, 409);
+		}
 		return c.json({ error: (err as Error).message }, 400);
 	}
 });

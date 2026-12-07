@@ -61,7 +61,12 @@
 	}
 	loadProviders();
 
+	let fetchController: AbortController | null = null;
+
 	async function fetchLogs() {
+		fetchController?.abort();
+		const controller = new AbortController();
+		fetchController = controller;
 		loading = true;
 		try {
 			const params = new URLSearchParams();
@@ -74,34 +79,39 @@
 			if (successFilter === 'success') params.set('success', '1');
 			else if (successFilter === 'failed') params.set('success', '0');
 
-			const data = await getCallLogs(params);
+			const data = await getCallLogs(params, controller.signal);
+			if (controller.signal.aborted) return;
 			entries = data.logs || [];
 			total = data.total || 0;
 			hasMore = data.hasMore || false;
 		} catch (err: any) {
+			if (err?.name === 'AbortError') return;
 			toasts.show(err.message || '获取日志失败', 'error');
-		} finally { loading = false; }
+		} finally {
+			if (fetchController === controller) {
+				loading = false;
+			}
+		}
 	}
 
 	// Debounce search: wait 500ms after last keystroke before firing
-	let searchTimer: ReturnType<typeof setTimeout>;
 	$effect(() => {
 		const q = search;
-		clearTimeout(searchTimer);
-		searchTimer = setTimeout(() => {
-			debouncedSearch = q;
+		const timer = setTimeout(() => {
+			if (q !== debouncedSearch) {
+				page = 0;
+				debouncedSearch = q;
+			}
 		}, 500);
+		return () => clearTimeout(timer);
 	});
 
 	$effect(() => {
 		void page; void pageSize; void debouncedSearch; void providerFilter; void streamFilter; void successFilter;
 		fetchLogs();
-	});
-
-	// Reset page to 0 when search text changes
-	$effect(() => {
-		debouncedSearch;
-		page = 0;
+		return () => {
+			fetchController?.abort();
+		};
 	});
 
 	function handleRefresh() { fetchLogs(); }
@@ -118,8 +128,11 @@
 		try {
 			const res = await clearCallLogs();
 			toasts.show(`已清空 ${res.deleted} 条调用记录`);
-			page = 0;
-			await fetchLogs();
+			if (page !== 0) {
+				page = 0;
+			} else {
+				await fetchLogs();
+			}
 		} catch (err: any) {
 			toasts.show(err.message || '清空失败', 'error');
 		} finally {

@@ -59,6 +59,7 @@
       await updateProvider(id, {
         id: p.id, type: p.type, name: p.name, enabled: !p.enabled,
         config: p.config, models: p.models, weight: p.weight,
+        hiddenModels: p.hiddenModels,
       });
       await loadProviders();
       toasts.show(p.enabled ? '已禁用' : '已启用');
@@ -137,7 +138,7 @@
 {:else}
   <div style="display:flex;flex-direction:column;gap:12px">
     {#each providers as p (p.id)}
-      <ProviderCard provider={p} onedit={handleEdit} ontoggle={handleToggle} ondelete={handleDelete} />
+      <ProviderCard provider={p} onedit={handleEdit} ontoggle={handleToggle} ondelete={handleDelete} onupdated={loadProviders} />
     {/each}
   </div>
 {/if}

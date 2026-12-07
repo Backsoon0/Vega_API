@@ -96,20 +96,19 @@ app.route('/anthropic', anthropicMessagesRoutes);
 
 // ---- Global JSON error handler ----
 // Prevents Hono's default plain-text "Internal Server Error" (500) from reaching
-// JSON API clients (OpenAI/Gemini/Anthropic SDKs, Rikka, etc.).
+// JSON API clients (OpenAI/Gemini/Anthropic SDKs, Rikka, etc.) while preserving
+// headers already set by middleware (such as CORS headers).
 app.onError((err, c) => {
 	console.error('Unhandled app error:', err?.message || err, err?.stack);
-	const message = `Internal server error: ${err?.message || 'Unexpected error'}`;
+	const message = 'Internal server error';
 	const path = c.req.path;
 	const dialect = path.startsWith('/v1beta')
 		? 'google'
 		: path.startsWith('/anthropic')
 			? 'anthropic'
 			: 'openai';
-	return new Response(formatDialectErrorBody(message, 500, dialect), {
-		status: 500,
-		headers: { 'Content-Type': 'application/json' },
-	});
+	c.header('Content-Type', 'application/json');
+	return c.body(formatDialectErrorBody(message, 500, dialect), 500);
 });
 
 // Generic API fallbacks for unimplemented routes (never fall through to SPA HTML)
@@ -136,38 +135,54 @@ app.all('/anthropic/*', async (c) => {
 app.get('/*', async (c) => {
 	if (c.env.ASSETS) {
 		try {
-			return c.env.ASSETS.fetch(c.req.raw);
+			return await c.env.ASSETS.fetch(c.req.raw);
 		} catch {
 			/* fall through */
 		}
 	}
-	return c.json({ error: { message: 'Not Found' } }, 404, { 'Connection': 'keep-alive' });
+	return c.json({ error: { message: 'Not Found' } }, 404);
 });
 
-// ---- One-time runtime init (per isolate / per cold start) ----
+// ---- One-time runtime init (per isolate / per cold start, concurrency-deduped) ----
 let schemaInitialized = false;
+let schemaInitPromise: Promise<void> | null = null;
 let cbConfigInitialized = false;
+let cbConfigPromise: Promise<void> | null = null;
 
 /**
  * Prepare the runtime on first use: initialize the database schema and load the
- * circuit-breaker config. Idempotent across cold starts so the Cloudflare Worker
- * and Vercel function both call it once per isolate.
+ * circuit-breaker config. Idempotent and concurrency-deduped across cold starts
+ * so concurrent requests never stampede DDL or trigger Postgres pg_type races.
  */
 export async function prepareRuntime(env: Env): Promise<void> {
 	if (!schemaInitialized) {
-		try {
-			await initSchema(env);
-			schemaInitialized = true;
-		} catch (err) {
-			console.error('Schema init error:', (err as Error).message);
+		if (!schemaInitPromise) {
+			schemaInitPromise = initSchema(env)
+				.then(() => {
+					schemaInitialized = true;
+				})
+				.catch((err) => {
+					console.error('Schema init error:', (err as Error).message);
+				})
+				.finally(() => {
+					schemaInitPromise = null;
+				});
 		}
+		await schemaInitPromise;
 	}
 	if (!cbConfigInitialized) {
-		try {
-			await ensureConfigLoaded(env);
-			cbConfigInitialized = true;
-		} catch (err) {
-			console.error('Circuit breaker config load error:', (err as Error).message);
+		if (!cbConfigPromise) {
+			cbConfigPromise = ensureConfigLoaded(env)
+				.then(() => {
+					cbConfigInitialized = true;
+				})
+				.catch((err) => {
+					console.error('Circuit breaker config load error:', (err as Error).message);
+				})
+				.finally(() => {
+					cbConfigPromise = null;
+				});
 		}
+		await cbConfigPromise;
 	}
 }

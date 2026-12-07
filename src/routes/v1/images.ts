@@ -34,6 +34,7 @@ import {
 	errorTypeForStatus,
 } from '../../upstream-errors.js';
 import { getClientIp, anySignal } from '../../request-util.js';
+import { normalizeOpenAIBaseUrl } from './upstream-util.js';
 
 export const v1ImageRoutes = new Hono<{ Bindings: Env }>();
 
@@ -96,10 +97,7 @@ async function handleOpenAIImagePassthrough(
 ): Promise<Response> {
 	const modelId = String(body.model).trim();
 	const apiKey = provider.provider.config.apiKey;
-	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
-	if (!baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) {
-		baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
-	}
+	const baseUrl = normalizeOpenAIBaseUrl(provider.provider.config.baseUrl);
 
 	// Images never stream — strip the flag so upstreams don't reject it.
 	const upstreamBody = { ...body };
@@ -216,7 +214,7 @@ async function handleGoogleImageGeneration(
 		for (const part of candidate?.content?.parts || []) {
 			const inline = part?.inlineData || part?.inline_data;
 			if (inline?.data && typeof inline.data === 'string') images.push(inline.data);
-			else if (typeof part?.text === 'string' && part.text.trim()) textParts.push(part.text.trim());
+			else if (!part?.thought && typeof part?.text === 'string' && part.text.trim()) textParts.push(part.text.trim());
 		}
 	}
 
@@ -361,16 +359,20 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 
 		try {
 			const type = candidate.provider.type;
+			const targetModel = candidate.matchedModel || modelId;
 			let response: Response;
 
 			if (type === 'openai') {
+				const targetBody = targetModel !== modelId
+					? { ...(body as Record<string, unknown>), model: targetModel }
+					: (body as Record<string, unknown>);
 				response = await handleOpenAIImagePassthrough(
-					body as Record<string, unknown>, requestId, candidate, c.env, ip, execCtx, startMs, clientSignal, clientKeyName,
+					targetBody, requestId, candidate, c.env, ip, execCtx, startMs, clientSignal, clientKeyName,
 				);
 			} else {
 				// Google/Vertex native path. Strip provider prefixes the same way
 				// the chat route does before calling the native API.
-				const cleanedModel = modelId.replace(/^(google\/|models\/)+/, '');
+				const cleanedModel = targetModel.replace(/^(google\/|models\/)+/, '');
 				response = await handleGoogleImageGeneration(
 					candidate, cleanedModel, prompt.trim(), n, requestId, c.env, ip, execCtx, startMs, clientSignal, clientKeyName,
 				);
@@ -395,6 +397,10 @@ v1ImageRoutes.post('/images/generations', async (c: Context<{ Bindings: Env }>) 
 			recordCBSuccess(candidate.provider.id);
 			return response;
 		} catch (err) {
+			// Client disconnected — never failover and never trip the circuit breaker.
+			if (clientSignal.aborted) {
+				return new Response(null, { status: 499 });
+			}
 			const isUpstream = err instanceof UpstreamHttpError;
 			const status = isUpstream ? err.status : 503;
 			const errText = isUpstream

@@ -71,6 +71,7 @@ async function setConfig(env: Env, key: string, value: string): Promise<void> {
     .bind(key, value)
     .run();
   configCache.delete(key);
+  configCachePromises.delete(key);
   configWriteGen++;
 }
 
@@ -80,6 +81,7 @@ async function deleteConfig(env: Env, key: string): Promise<void> {
     .bind(key)
     .run();
   configCache.delete(key);
+  configCachePromises.delete(key);
   configWriteGen++;
 }
 
@@ -108,23 +110,93 @@ function safeParseStringArray(raw: string | null | undefined): string[] {
   }
 }
 
-function rowToProvider(row: ProviderRow, decryptedConfig: Record<string, string>): Provider {
-  let hiddenModels: string[] = [];
+/** Parse a JSON string-record object safely, returning {} on malformed input. */
+function safeParseConfigObject(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
   try {
-    hiddenModels = JSON.parse(row.hidden_models || '[]');
-    if (!Array.isArray(hiddenModels)) hiddenModels = [];
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+    return {};
   } catch {
-    hiddenModels = [];
+    return {};
   }
+}
+
+/** Check if a hostname points to loopback, cloud metadata, or private/link-local IP space. */
+function isBlockedUpstreamHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === '::' ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata.goog' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  // IPv4 literal check
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true; // AWS/GCP/Azure link-local & metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  }
+  // IPv6 ULA (fc00::/7), link-local (fe80::/10), IPv4-mapped (::ffff:...)
+  if (h.includes(':')) {
+    if (/^(fc|fd|fe[89ab])/i.test(h)) return true;
+    if (h.startsWith('::ffff:')) {
+      const mapped = h.slice(7);
+      return isBlockedUpstreamHost(mapped);
+    }
+  }
+  return false;
+}
+
+/** Validate provider config fields against SSRF / host-injection vectors. */
+function validateProviderConfig(type: string, config: Record<string, string>): void {
+  if (type === 'openai' && config.baseUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(config.baseUrl);
+    } catch {
+      throw new Error('Invalid baseUrl: must be a valid HTTP(S) URL');
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Invalid baseUrl: only http:// and https:// URLs are allowed');
+    }
+    if (isBlockedUpstreamHost(parsed.hostname)) {
+      throw new Error('Invalid baseUrl: private, loopback, or metadata hosts are not allowed');
+    }
+  }
+  if (type === 'vertex_ai') {
+    if (config.projectId && !/^[a-zA-Z0-9._:-]{1,128}$/.test(config.projectId)) {
+      throw new Error('Invalid Vertex AI projectId');
+    }
+    if (config.location && !/^[a-z0-9-]{1,64}$/.test(config.location)) {
+      throw new Error('Invalid Vertex AI location (must match ^[a-z0-9-]+$)');
+    }
+  }
+}
+
+function rowToProvider(row: ProviderRow, decryptedConfig: Record<string, string>): Provider {
   return {
     id: row.id,
     type: row.type as Provider['type'],
     name: row.name,
     enabled: row.enabled === 1,
     config: decryptedConfig,
-    models: JSON.parse(row.models || '[]'),
+    models: safeParseStringArray(row.models),
     weight: row.weight,
-    hiddenModels,
+    hiddenModels: safeParseStringArray(row.hidden_models),
   };
 }
 
@@ -139,23 +211,35 @@ function maskSensitiveConfig(config: Record<string, string>): Record<string, str
   return masked;
 }
 
+async function decryptProviderConfig(env: Env, providerId: string, rawConfig: string | null | undefined): Promise<Record<string, string>> {
+  const config = safeParseConfigObject(rawConfig);
+  for (const [key, val] of Object.entries(config)) {
+    if (typeof val === 'string' && val.startsWith('enc:')) {
+      try {
+        config[key] = await decrypt(env, val);
+      } catch (err) {
+        // Never leak raw "enc:..." ciphertext to external upstreams; blank out
+        // the undecryptable field so other healthy providers keep working.
+        console.error(`Failed to decrypt config.${key} for provider "${providerId}":`, (err as Error).message);
+        config[key] = '';
+      }
+    }
+  }
+  return config;
+}
+
 export async function listProviders(env: Env): Promise<Provider[]> {
   const rows = await env.DB
     .prepare('SELECT * FROM providers ORDER BY id')
     .all<ProviderRow>();
   if (!rows.results?.length) return [];
 
-  const providers: Provider[] = [];
-  for (const row of rows.results) {
-    const config = JSON.parse(row.config || '{}');
-    for (const [key, val] of Object.entries(config)) {
-      if (typeof val === 'string' && val.startsWith('enc:')) {
-        config[key] = await decrypt(env, val as string);
-      }
-    }
-    providers.push(rowToProvider(row, config));
-  }
-  return providers;
+  return Promise.all(
+    rows.results.map(async (row) => {
+      const config = await decryptProviderConfig(env, row.id, row.config);
+      return rowToProvider(row, config);
+    }),
+  );
 }
 
 export async function listProvidersMasked(env: Env): Promise<Provider[]> {
@@ -165,7 +249,7 @@ export async function listProvidersMasked(env: Env): Promise<Provider[]> {
   if (!rows.results?.length) return [];
 
   return rows.results.map(row => {
-    const config = JSON.parse(row.config || '{}');
+    const config = safeParseConfigObject(row.config);
     return rowToProvider(row, maskSensitiveConfig(config));
   });
 }
@@ -177,12 +261,7 @@ export async function getProvider(env: Env, id: string): Promise<Provider | null
     .first<ProviderRow>();
   if (!row) return null;
 
-  const config: Record<string, string> = JSON.parse(row.config || '{}');
-  for (const [key, val] of Object.entries(config)) {
-    if (typeof val === 'string' && val.startsWith('enc:')) {
-      config[key] = await decrypt(env, val as string);
-    }
-  }
+  const config = await decryptProviderConfig(env, row.id, row.config);
   return rowToProvider(row, config);
 }
 
@@ -194,7 +273,7 @@ export async function getProviderMasked(env: Env, id: string): Promise<Provider 
     .first<ProviderRow>();
   if (!row) return null;
 
-  const config = JSON.parse(row.config || '{}');
+  const config = safeParseConfigObject(row.config);
   return rowToProvider(row, maskSensitiveConfig(config));
 }
 
@@ -205,28 +284,53 @@ async function getProviderRaw(env: Env, id: string): Promise<ProviderRow | null>
     .first<ProviderRow>();
 }
 
+export class ConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConflictError';
+  }
+}
+
 export async function saveProvider(
   env: Env,
-  provider: Partial<Provider> & { id: string }
+  provider: Partial<Provider> & { id: string },
+  opts?: { createOnly?: boolean },
 ): Promise<Provider> {
-  const { id, type, name, enabled, config = {}, models, weight, hiddenModels } = provider;
+  const rawId = typeof provider.id === 'string' ? provider.id.trim() : '';
+  const { type, name, enabled, models, weight, hiddenModels } = provider;
 
-  if (!id) {
+  if (!rawId) {
     throw new Error('Provider must have id');
+  }
+  const id = rawId;
+
+  if (provider.config !== undefined && (typeof provider.config !== 'object' || provider.config === null || Array.isArray(provider.config))) {
+    throw new Error('Provider config must be a JSON object');
+  }
+  const config: Record<string, string> = {};
+  for (const [k, v] of Object.entries(provider.config || {})) {
+    if (typeof v === 'string') config[k] = v;
+  }
+
+  if (models !== undefined && (!Array.isArray(models) || !models.every((m) => typeof m === 'string'))) {
+    throw new Error('Provider models must be an array of strings');
+  }
+  if (hiddenModels !== undefined && (!Array.isArray(hiddenModels) || !hiddenModels.every((m) => typeof m === 'string'))) {
+    throw new Error('Provider hiddenModels must be an array of strings');
   }
 
   const existing = await getProviderRaw(env, id);
-  const existingConfig: Record<string, string> = existing
-    ? JSON.parse(existing.config || '{}')
-    : {};
-  const existingModels: string[] = existing
-    ? JSON.parse(existing.models || '[]')
-    : [];
-  const existingHidden: string[] = existing ? safeParseStringArray(existing.hidden_models) : [];
+  if (opts?.createOnly && existing) {
+    throw new ConflictError(`提供商 ID "${id}" 已存在`);
+  }
+
+  const existingConfig = safeParseConfigObject(existing?.config);
+  const existingModels = safeParseStringArray(existing?.models);
+  const existingHidden = safeParseStringArray(existing?.hidden_models);
 
   // Resolve final values: use existing row values as defaults for omitted fields
   const finalType = type ?? (existing ? existing.type : undefined);
-  const finalName = name ?? (existing ? existing.name : undefined);
+  const finalName = typeof name === 'string' ? name.trim() : (existing ? existing.name : undefined);
   if (!finalType || !finalName) {
     throw new Error('Provider must have id, type, and name');
   }
@@ -237,14 +341,32 @@ export async function saveProvider(
   }
 
   // Merge config: start with existing non-sensitive fields, overlay new values.
-  // Sensitive fields (apiKey/privateKey) are handled separately below.
+  // Sensitive fields (apiKey/privateKey) and explicit clears are handled below.
   const encryptedConfig: Record<string, string> = { ...existingConfig, ...config };
-  const sensitiveKeys = ['apiKey', 'privateKey'];
 
+  // OpenAI: explicit empty baseUrl clears the previously saved custom baseUrl.
+  if (finalType === 'openai' && 'baseUrl' in config && config.baseUrl.trim() === '') {
+    delete encryptedConfig.baseUrl;
+  }
+
+  // Vertex AI: switching between service_account and api_key auth modes must
+  // drop the opposite mode's credential, otherwise `isVertexApiKeyMode()` stays
+  // permanently stuck on a leftover `apiKey`.
+  if (finalType === 'vertex_ai') {
+    const hasSaEmail = typeof config.serviceAccountEmail === 'string' && config.serviceAccountEmail.trim().length > 0;
+    const hasApiKeyField = 'apiKey' in config;
+    if (hasSaEmail && !hasApiKeyField) {
+      delete encryptedConfig.apiKey;
+    } else if (hasApiKeyField && !('serviceAccountEmail' in config) && !('privateKey' in config)) {
+      delete encryptedConfig.serviceAccountEmail;
+      delete encryptedConfig.privateKey;
+    }
+  }
+
+  const sensitiveKeys = ['apiKey', 'privateKey'];
   for (const key of sensitiveKeys) {
     const newVal = config[key];
     if (newVal === undefined) {
-      // Field not provided in update — keep existing encrypted value (already in encryptedConfig from spread)
       continue;
     }
     if (!newVal || newVal === '***encrypted***' || newVal.trim() === '') {
@@ -253,24 +375,30 @@ export async function saveProvider(
       } else {
         delete encryptedConfig[key];
       }
-    } else if (!newVal.startsWith('enc:')) {
+    } else if (existingConfig[key] && newVal === existingConfig[key] && newVal.startsWith('enc:')) {
+      // Exact match to existing ciphertext — preserve without double-encrypting.
+      encryptedConfig[key] = existingConfig[key];
+    } else {
       encryptedConfig[key] = await encrypt(env, newVal);
     }
   }
+
+  validateProviderConfig(finalType, encryptedConfig);
 
   // Resolve enabled/weight/models with existing-row fallbacks
   const enabledInt = enabled === undefined
     ? (existing ? existing.enabled : 1)
     : (enabled !== false ? 1 : 0);
-  const finalWeight = weight === undefined
-    ? (existing ? existing.weight : 1)
-    : weight;
-  const finalModels = models === undefined
-    ? existingModels
-    : models;
-  const finalHiddenModels = hiddenModels === undefined
-    ? existingHidden
-    : (Array.isArray(hiddenModels) ? hiddenModels : []);
+  let finalWeight = existing ? existing.weight : 1;
+  if (weight !== undefined) {
+    const w = Number(weight);
+    if (!Number.isFinite(w) || w < 0) {
+      throw new Error('Provider weight must be a non-negative number');
+    }
+    finalWeight = Math.min(1000, Math.floor(w));
+  }
+  const finalModels = models === undefined ? existingModels : models;
+  const finalHiddenModels = hiddenModels === undefined ? existingHidden : hiddenModels;
 
   await env.DB
     .prepare(
@@ -320,10 +448,19 @@ export async function getClientApiKey(env: Env): Promise<string | null> {
   const cached = configCache.get('__decrypted_client_api_key__');
   if (cached && Date.now() < cached.expiresAt) return cached.value;
 
+  const genBeforeRead = configWriteGen;
   const raw = await getConfigCached(env, 'client_api_key', HOT_KEY_TTL_MS);
   if (!raw) return null;
-  const decrypted = await decrypt(env, raw);
-  configCache.set('__decrypted_client_api_key__', { value: decrypted, expiresAt: Date.now() + HOT_KEY_TTL_MS });
+  let decrypted: string;
+  try {
+    decrypted = await decrypt(env, raw);
+  } catch (err) {
+    console.error('Failed to decrypt legacy client_api_key:', (err as Error).message);
+    return null;
+  }
+  if (genBeforeRead === configWriteGen) {
+    configCache.set('__decrypted_client_api_key__', { value: decrypted, expiresAt: Date.now() + HOT_KEY_TTL_MS });
+  }
   return decrypted;
 }
 
@@ -335,6 +472,7 @@ export async function setClientApiKey(env: Env, key: string | null): Promise<voi
 		const encrypted = await encrypt(env, key);
 		await setConfig(env, 'client_api_key', encrypted);
 	}
+	configCache.delete('__decrypted_client_api_key__');
 }
 
 // ---- API Keys (multi-key) ----
@@ -409,15 +547,72 @@ type ApiKeyRow = {
 	quota_period: string | null;
 };
 
+export async function getApiKeyById(env: Env, id: number): Promise<ApiKeyInfo | null> {
+	const row = await env.DB
+		.prepare(`SELECT ${API_KEY_INFO_COLS} FROM api_keys WHERE id = ?`)
+		.bind(id)
+		.first<ApiKeyRow>();
+	if (!row) return null;
+	return await rowToApiKeyInfo(env, row);
+}
+
 export async function listApiKeys(env: Env): Promise<ApiKeyInfo[]> {
 	const rows = await env.DB
 		.prepare(`SELECT ${API_KEY_INFO_COLS} FROM api_keys ORDER BY id`)
 		.all<ApiKeyRow>();
-	const out: ApiKeyInfo[] = [];
-	for (const r of rows.results || []) {
-		out.push(await rowToApiKeyInfo(env, r));
+	const list = rows.results || [];
+	if (list.length === 0) return [];
+
+	// Batch usage lookup (2 queries max instead of 1 + N sequential queries)
+	const dayFrom = quotaPeriodStart('day');
+	const monthFrom = quotaPeriodStart('month');
+	const [dayRows, monthRows] = await Promise.all([
+		env.DB
+			.prepare(
+				'SELECT key_name, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM key_usage_daily WHERE date >= ? GROUP BY key_name',
+			)
+			.bind(dayFrom)
+			.all<{ key_name: string; calls: number | null; pt: number | null; ct: number | null }>()
+			.catch(() => ({ results: [] })),
+		env.DB
+			.prepare(
+				'SELECT key_name, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM key_usage_daily WHERE date >= ? GROUP BY key_name',
+			)
+			.bind(monthFrom)
+			.all<{ key_name: string; calls: number | null; pt: number | null; ct: number | null }>()
+			.catch(() => ({ results: [] })),
+	]);
+
+	const dayMap = new Map<string, { calls: number; tokens: number }>();
+	for (const r of dayRows.results || []) {
+		dayMap.set(r.key_name, {
+			calls: Number(r.calls) || 0,
+			tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+		});
 	}
-	return out;
+	const monthMap = new Map<string, { calls: number; tokens: number }>();
+	for (const r of monthRows.results || []) {
+		monthMap.set(r.key_name, {
+			calls: Number(r.calls) || 0,
+			tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+		});
+	}
+
+	return list.map((r) => {
+		const period = normalizePeriod(r.quota_period);
+		const usage = (period === 'month' ? monthMap : dayMap).get(r.name) ?? { calls: 0, tokens: 0 };
+		return {
+			id: r.id,
+			name: r.name,
+			createdAt: r.created_at,
+			lastUsedAt: r.last_used_at,
+			quotaCalls: r.quota_calls ?? null,
+			quotaTokens: r.quota_tokens ?? null,
+			quotaPeriod: period,
+			usageCalls: usage.calls,
+			usageTokens: usage.tokens,
+		};
+	});
 }
 
 export async function createApiKey(
@@ -507,20 +702,10 @@ export async function migrateLegacyApiKey(env: Env, name: string): Promise<ApiKe
 		.bind(hash)
 		.first<{ id: number }>();
 	if (existing) {
-		// Key already migrated — just update the name and delete legacy
+		// Key already migrated — update the name, delete legacy, and return the real row.
 		await renameApiKey(env, existing.id, name);
 		await setClientApiKey(env, null);
-		return {
-			id: existing.id,
-			name,
-			createdAt: now,
-			lastUsedAt: null,
-			quotaCalls: null,
-			quotaTokens: null,
-			quotaPeriod: 'day',
-			usageCalls: 0,
-			usageTokens: 0,
-		};
+		return await getApiKeyById(env, existing.id);
 	}
 
 	await env.DB
@@ -549,16 +734,12 @@ export async function updateApiKeyLastUsed(env: Env, keyHash: string): Promise<v
 
 /** Check if the api_keys table has any rows. Used by auth middleware to decide
  * whether to deny access when no key matched and no legacy key is configured.
- * Returns false on error (e.g., table not yet created) to avoid blocking auth. */
+ * Fails closed: DB errors propagate so transient failures never flip auth into public mode. */
 export async function hasAnyApiKeys(env: Env): Promise<boolean> {
-  try {
-    const row = await env.DB
-      .prepare('SELECT 1 as c FROM api_keys LIMIT 1')
-      .first<{ c: number }>();
-    return !!row;
-  } catch {
-    return false;
-  }
+  const row = await env.DB
+    .prepare('SELECT 1 as c FROM api_keys LIMIT 1')
+    .first<{ c: number }>();
+  return !!row;
 }
 
 /**
@@ -607,9 +788,12 @@ export async function getCircuitBreakerConfig(env: Env): Promise<{ threshold: nu
 	};
 }
 
-export async function setCircuitBreakerConfig(env: Env, threshold: number, cooldownSeconds: number): Promise<void> {
-	await setConfig(env, 'circuit_breaker_threshold', String(Math.max(1, threshold)));
-	await setConfig(env, 'circuit_breaker_cooldown_seconds', String(Math.max(5, cooldownSeconds)));
+export async function setCircuitBreakerConfig(env: Env, threshold: number, cooldownSeconds: number): Promise<{ threshold: number; cooldownSeconds: number }> {
+	const safeThreshold = Number.isFinite(threshold) ? Math.min(100, Math.max(1, Math.floor(threshold))) : 5;
+	const safeCooldown = Number.isFinite(cooldownSeconds) ? Math.min(3600, Math.max(5, Math.floor(cooldownSeconds))) : 30;
+	await setConfig(env, 'circuit_breaker_threshold', String(safeThreshold));
+	await setConfig(env, 'circuit_breaker_cooldown_seconds', String(safeCooldown));
+	return { threshold: safeThreshold, cooldownSeconds: safeCooldown };
 }
 
 // ---- Call log retention ----

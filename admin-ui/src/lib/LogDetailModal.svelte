@@ -24,7 +24,7 @@
 	}
 
 	function onKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape') onclose();
+		if (open && e.key === 'Escape') onclose();
 	}
 </script>
 

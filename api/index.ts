@@ -97,18 +97,51 @@ function isWebRequest(req: any): req is Request {
 	return !!req && typeof req.url === 'string' && typeof req.method === 'string' && req.headers && typeof req.headers.get === 'function';
 }
 
-/** Read a Node `IncomingMessage` body fully into a Buffer (more reliable than streaming). */
-function readNodeBody(req: any): Promise<Uint8Array> {
+/** Maximum Node request body size (matches route MAX_BODY_SIZE = 5 MB). */
+const MAX_NODE_BODY_BYTES = 5_242_880;
+
+export class PayloadTooLargeError extends Error {
+	readonly status = 413;
+	constructor(bytes: number) {
+		super(`Request body too large: ${bytes} bytes (max ${MAX_NODE_BODY_BYTES})`);
+		this.name = 'PayloadTooLargeError';
+	}
+}
+
+/** Read a Node `IncomingMessage` body into a Buffer with a hard byte cap to prevent OOM DoS. */
+function readNodeBody(req: any, maxBytes = MAX_NODE_BODY_BYTES): Promise<Uint8Array> {
 	return new Promise((resolve, reject) => {
 		const chunks: Uint8Array[] = [];
-		req.on('data', (chunk: Uint8Array) => chunks.push(chunk));
-		req.on('end', () => resolve(Buffer.concat(chunks)));
-		req.on('error', reject);
+		let total = 0;
+		let settled = false;
+		const fail = (err: Error) => {
+			if (settled) return;
+			settled = true;
+			reject(err);
+		};
+		req.on('data', (chunk: Uint8Array) => {
+			if (settled) return;
+			total += chunk.byteLength;
+			if (total > maxBytes) {
+				req.pause?.();
+				req.destroy?.();
+				fail(new PayloadTooLargeError(total));
+				return;
+			}
+			chunks.push(chunk);
+		});
+		req.on('end', () => {
+			if (settled) return;
+			settled = true;
+			resolve(Buffer.concat(chunks));
+		});
+		req.on('aborted', () => fail(new Error('Client aborted request')));
+		req.on('error', (err: Error) => fail(err));
 	});
 }
 
 /** Build a web `Request` from a Vercel/Node request (web Request or IncomingMessage). */
-async function toWebRequest(req: any): Promise<Request> {
+async function toWebRequest(req: any, res?: any): Promise<Request> {
 	if (isWebRequest(req)) return req as Request;
 
 	// Node IncomingMessage path.
@@ -117,12 +150,27 @@ async function toWebRequest(req: any): Promise<Request> {
 	for (const [k, v] of Object.entries(rawHeaders)) {
 		if (v != null) headers.set(k, Array.isArray(v) ? v.join(', ') : String(v));
 	}
-	const host = headers.get('host') || 'localhost';
-	const proto = headers.get('x-forwarded-proto') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+	const host = (headers.get('host') || 'localhost').split(',')[0].trim() || 'localhost';
+	const rawProto = (headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+	const proto =
+		rawProto === 'http' || rawProto === 'https'
+			? rawProto
+			: host.startsWith('localhost') || host.startsWith('127.0.0.1')
+				? 'http'
+				: 'https';
 	const url = `${proto}://${host}${req.url || '/'}`;
 	const method = String(req.method || 'GET').toUpperCase();
 
-	const init: Record<string, unknown> = { method, headers };
+	const abortController = new AbortController();
+	const onClientDisconnect = () => {
+		if (!res || !res.writableEnded) {
+			abortController.abort();
+		}
+	};
+	if (typeof req.on === 'function') req.on('aborted', onClientDisconnect);
+	if (res && typeof res.on === 'function') res.on('close', onClientDisconnect);
+
+	const init: Record<string, unknown> = { method, headers, signal: abortController.signal };
 	if (method !== 'GET' && method !== 'HEAD' && typeof req.on === 'function') {
 		// Buffer/Uint8Array body — no `duplex` needed (that's only for stream bodies).
 		init.body = await readNodeBody(req);
@@ -165,7 +213,7 @@ export default async function handler(req: any, res?: any): Promise<Response | v
 		const runtimeEnv = getEnv();
 		// One-time per-cold-start init: schema + circuit-breaker config.
 		await prepareRuntime(runtimeEnv);
-		const request = await toWebRequest(req);
+		const request = await toWebRequest(req, res);
 		const response = await app.fetch(request, runtimeEnv, executionCtxShim as never);
 
 		if (res && typeof res.statusCode === 'number') {
@@ -174,18 +222,19 @@ export default async function handler(req: any, res?: any): Promise<Response | v
 		}
 		return response;
 	} catch (err) {
-		// Surface the real error (e.g. missing env var, DB connection failure) so it's
-		// visible in the response instead of a generic 500.
+		const status = err instanceof PayloadTooLargeError ? 413 : 500;
 		console.error('Vercel handler error:', err);
-		const message = (err as Error)?.message || String(err);
-		const body = JSON.stringify({ error: { message: `Function error: ${message}`, type: 'server_error' } }, null, 2);
+		const message = status === 413 ? (err as Error).message : 'Internal server error';
+		const body = JSON.stringify({ error: { message, type: status === 413 ? 'invalid_request_error' : 'server_error' } }, null, 2);
 		if (res && typeof res.statusCode === 'number') {
-			res.statusCode = 500;
-			res.setHeader('content-type', 'application/json');
-			res.end(body);
+			if (!res.headersSent) {
+				res.statusCode = status;
+				res.setHeader('content-type', 'application/json');
+			}
+			if (!res.writableEnded) res.end(res.headersSent && res.statusCode === 200 ? undefined : body);
 			return;
 		}
-		return new Response(body, { status: 500, headers: { 'content-type': 'application/json' } });
+		return new Response(body, { status, headers: { 'content-type': 'application/json' } });
 	}
 }
 

@@ -1,20 +1,37 @@
-<script lang="ts">
-	import { marked, type TokenizerAndRendererExtension } from "marked";
+<script module lang="ts">
+	import { Marked, type TokenizerAndRendererExtension } from "marked";
 	import katex from "katex";
-	import "katex/dist/katex.min.css";
 
-	interface Props {
-		text: string;
-		class?: string;
+	function escapeHtml(input: string): string {
+		return input
+			.replace(/&/g, "&amp;")
+			.replace(/</g, "&lt;")
+			.replace(/>/g, "&gt;")
+			.replace(/"/g, "&quot;")
+			.replace(/'/g, "&#39;");
 	}
 
-	let { text: rawText, class: cls = "" }: Props = $props();
+	function isSafeUrl(href: string | null | undefined, allowMailto = true): boolean {
+		if (!href) return false;
+		const trimmed = href.trim();
+		if (!trimmed) return false;
+		if (trimmed.startsWith("/") || trimmed.startsWith("#") || trimmed.startsWith("?")) {
+			// Disallow protocol-relative URLs like //evil.com
+			return !trimmed.startsWith("//");
+		}
+		try {
+			const parsed = new URL(trimmed, "https://localhost");
+			if (parsed.protocol === "http:" || parsed.protocol === "https:") return true;
+			if (allowMailto && parsed.protocol === "mailto:") return true;
+			return false;
+		} catch {
+			return false;
+		}
+	}
 
-	// Preprocess: normalize LaTeX delimiters before markdown parsing.
-	// Many models output \[...\] / \(...\) instead of $$...$$ / $...$.
-	function normalizeLatex(input: string): string {
+	function normalizeLatexSegment(segment: string): string {
 		// \[...\] → display math (block level)
-		let out = input.replace(/\\\[([\s\S]*?)\\\]/g, (_m: string, math: string) => {
+		let out = segment.replace(/\\\[([\s\S]*?)\\\]/g, (_m: string, math: string) => {
 			return `\n\n$$\n${math.trim()}\n$$\n\n`;
 		});
 		// \(...\) → inline math
@@ -24,9 +41,26 @@
 		return out;
 	}
 
-	let text = $derived(normalizeLatex(rawText));
+	// Preprocess: normalize LaTeX delimiters outside fenced/inline code blocks.
+	// Many models output \[...\] / \(...\) instead of $$...$$ / $...$.
+	function normalizeLatex(input: string): string {
+		const codePattern = /(```[\s\S]*?```|~~~[\s\S]*?~~~|```[\s\S]*$|~~~[\s\S]*$|`[^`\n]+`)/g;
+		let result = "";
+		let lastIndex = 0;
+		let match: RegExpExecArray | null;
+		while ((match = codePattern.exec(input)) !== null) {
+			if (match.index > lastIndex) {
+				result += normalizeLatexSegment(input.slice(lastIndex, match.index));
+			}
+			result += match[0];
+			lastIndex = match.index + match[0].length;
+		}
+		if (lastIndex < input.length) {
+			result += normalizeLatexSegment(input.slice(lastIndex));
+		}
+		return result;
+	}
 
-	// LaTeX extension for marked
 	const latexBlock: TokenizerAndRendererExtension = {
 		name: "latexBlock",
 		level: "block",
@@ -48,9 +82,11 @@
 				return katex.renderToString(token.text, {
 					displayMode: true,
 					throwOnError: false,
+					trust: false,
+					strict: false,
 				});
 			} catch {
-				return `<pre>${token.text}</pre>`;
+				return `<pre>${escapeHtml(String(token.text || ""))}</pre>`;
 			}
 		},
 	};
@@ -76,16 +112,59 @@
 			try {
 				return katex.renderToString(token.text, {
 					throwOnError: false,
+					trust: false,
+					strict: false,
 				});
 			} catch {
-				return token.text;
+				return escapeHtml(String(token.text || ""));
 			}
 		},
 	};
 
-	marked.use({ extensions: [latexBlock, latexInline] });
+	// Dedicated, module-scoped Marked instance with XSS-safe rendering:
+	// - Raw HTML in markdown is escaped rather than injected.
+	// - Links/images only permit safe protocols (http/https/mailto/relative).
+	const safeMarked = new Marked({ breaks: true });
+	safeMarked.use({
+		extensions: [latexBlock, latexInline],
+		renderer: {
+			html({ text }: { text: string }) {
+				return escapeHtml(text);
+			},
+			link({ href, title, tokens }: { href: string; title?: string | null; tokens: any[] }) {
+				const body = this.parser.parseInline(tokens);
+				if (!isSafeUrl(href, true)) {
+					return body;
+				}
+				const safeHref = escapeHtml(href);
+				const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+				return `<a href="${safeHref}"${titleAttr} target="_blank" rel="noopener noreferrer">${body}</a>`;
+			},
+			image({ href, title, text }: { href: string; title?: string | null; text: string }) {
+				if (!isSafeUrl(href, false)) {
+					return escapeHtml(text || "");
+				}
+				const safeHref = escapeHtml(href);
+				const altAttr = escapeHtml(text || "");
+				const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+				return `<img src="${safeHref}" alt="${altAttr}"${titleAttr} loading="lazy" />`;
+			},
+		},
+	});
+</script>
 
-	let html = $derived(marked.parse(text, { breaks: true }) as string);
+<script lang="ts">
+	import "katex/dist/katex.min.css";
+
+	interface Props {
+		text: string;
+		class?: string;
+	}
+
+	let { text: rawText, class: cls = "" }: Props = $props();
+
+	let text = $derived(normalizeLatex(rawText));
+	let html = $derived(safeMarked.parse(text) as string);
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->

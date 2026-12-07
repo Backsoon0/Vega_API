@@ -65,8 +65,11 @@ export async function recordUsage(
   apiKeyName: string = '',
 ): Promise<void> {
   try {
-    const today = isoDate();
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const today = now.slice(0, 10);
+    const promptTokens = Number.isFinite(usage.prompt) && usage.prompt > 0 ? Math.floor(usage.prompt) : 0;
+    const completionTokens = Number.isFinite(usage.completion) && usage.completion > 0 ? Math.floor(usage.completion) : 0;
 
     // Collect every statement, then commit in ONE D1 roundtrip via batch()
     // when available (D1 native — implicit transaction). Fallback: sequential
@@ -84,7 +87,7 @@ export async function recordUsage(
              prompt_tokens = usage_daily.prompt_tokens + ?,
              completion_tokens = usage_daily.completion_tokens + ?`
         )
-        .bind(today, providerId, model, usage.prompt, usage.completion, usage.prompt, usage.completion)
+        .bind(today, providerId, model, promptTokens, completionTokens, promptTokens, completionTokens)
     );
 
     // Insert into call_logs (includes new columns from migration 0005 + 0008)
@@ -96,7 +99,7 @@ export async function recordUsage(
         )
         .bind(
           now, ip, providerId, model,
-          usage.prompt || 0, usage.completion || 0,
+          promptTokens, completionTokens,
           durationMs, success ? 1 : 0,
           requestId, isStream ? 1 : 0,
           JSON.stringify(extra),
@@ -109,8 +112,6 @@ export async function recordUsage(
     // Keyed by key NAME (the only attribution available at every call site);
     // the auth middleware enforces quotas with the same lookup, so counts agree.
     if (apiKeyName) {
-      const p = usage.prompt || 0;
-      const co = usage.completion || 0;
       stmts.push(
         env.DB
           .prepare(
@@ -121,7 +122,7 @@ export async function recordUsage(
                prompt_tokens = key_usage_daily.prompt_tokens + ?,
                completion_tokens = key_usage_daily.completion_tokens + ?`
           )
-          .bind(apiKeyName, today, p, co, p, co)
+          .bind(apiKeyName, today, promptTokens, completionTokens, promptTokens, completionTokens)
       );
     }
 
@@ -137,7 +138,7 @@ export async function recordUsage(
              prompt_tokens = usage_hourly.prompt_tokens + ?,
              completion_tokens = usage_hourly.completion_tokens + ?`
         )
-        .bind(now.slice(0, 13), usage.prompt || 0, usage.completion || 0, usage.prompt || 0, usage.completion || 0)
+        .bind(now.slice(0, 13), promptTokens, completionTokens, promptTokens, completionTokens)
     );
 
     if (env.DB.batch) {
@@ -200,8 +201,10 @@ export async function getCallLogs(
     const params: (string | number)[] = [];
 
     if (opts.search) {
-      whereClauses += ' AND (ip LIKE ? OR provider_id LIKE ? OR model LIKE ? OR request_id LIKE ?)';
-      const s = `%${opts.search}%`;
+      // Escape SQL LIKE wildcards and match case-insensitively on both SQLite and Postgres
+      const escaped = opts.search.replace(/[\\%_]/g, (m) => `\\${m}`).toLowerCase();
+      whereClauses += " AND (LOWER(ip) LIKE ? ESCAPE '\\' OR LOWER(provider_id) LIKE ? ESCAPE '\\' OR LOWER(model) LIKE ? ESCAPE '\\' OR LOWER(request_id) LIKE ? ESCAPE '\\')";
+      const s = `%${escaped}%`;
       params.push(s, s, s, s);
     }
     if (opts.providerId) {
@@ -566,7 +569,13 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 	// Local midnight of "today", in shifted-UTC space (adding the offset to any UTC
 	// instant yields its local wall clock, so ISO date slices read as local dates).
 	const localTodayStartMs = Math.floor((nowMs + offsetMs) / 86400000) * 86400000;
-	const utcStartHour = new Date(localTodayStartMs - n * 86400000 - offsetMs).toISOString().slice(0, 13);
+	const fromUtcDate = new Date(localTodayStartMs - n * 86400000 - offsetMs).toISOString().slice(0, 10);
+	// Query usage_hourly from `fromUtcDate + 'T00'` (the start of the boundary UTC day)
+	// so `hourlyByUtcDate.get(fromUtcDate)` covers ALL 24 hours of that UTC day even
+	// when `tzOffsetMinutes < 0` (Americas) — otherwise hours 00..(|tz|-1) belonging to
+	// the prior local day would be missing from `covered` and mistakenly added to
+	// `series[0]` as a legacy `usage_daily` remainder.
+	const utcQueryStartHour = `${fromUtcDate}T00`;
 	const utcEndHour = new Date(nowMs).toISOString().slice(0, 13);
 	const localDateOf = (hourKey: string) =>
 		new Date(Date.parse(`${hourKey}:00:00Z`) + offsetMs).toISOString().slice(0, 10);
@@ -580,7 +589,7 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 			.prepare(
 				'SELECT bucket, calls, prompt_tokens as pt, completion_tokens as ct FROM usage_hourly WHERE bucket >= ? AND bucket <= ?',
 			)
-			.bind(utcStartHour, utcEndHour)
+			.bind(utcQueryStartHour, utcEndHour)
 			.all<{ bucket: string; calls: number; pt: number; ct: number }>();
 		for (const r of hourRows.results || []) {
 			const bucket = String(r.bucket);
@@ -601,7 +610,6 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 	}
 
 	try {
-		const fromUtcDate = new Date(localTodayStartMs - n * 86400000 - offsetMs).toISOString().slice(0, 10);
 		const dailyRows = await env.DB
 			.prepare(
 				'SELECT date, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM usage_daily WHERE date >= ? GROUP BY date ORDER BY date',

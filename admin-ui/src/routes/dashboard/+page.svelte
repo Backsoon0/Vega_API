@@ -39,29 +39,39 @@
     anthropic: "tag-anthropic",
   };
 
-  async function loadAll() {
+  let loadSeq = 0;
+
+  async function loadAll(hours = rangeHours) {
+    const seq = ++loadSeq;
     loading = true;
     error = "";
+    const errors: string[] = [];
     try {
       const [p, r, rs, logs] = await Promise.all([
-        getProviders().catch(() => [] as Provider[]),
-        getUsageReport(rangeHours).catch(() => null as UsageReport | null),
-        getRouteStats(rangeHours).catch(() => null as RouteStatsResponse | null),
-        getCallLogs(new URLSearchParams({ limit: "6" })).catch(() => ({ logs: [] as LogEntry[], total: 0, hasMore: false })),
+        getProviders().catch((e) => { errors.push(e?.message || "提供商列表"); return [] as Provider[]; }),
+        getUsageReport(hours).catch((e) => { errors.push(e?.message || "用量报表"); return null as UsageReport | null; }),
+        getRouteStats(hours).catch((e) => { errors.push(e?.message || "路由统计"); return null as RouteStatsResponse | null; }),
+        getCallLogs(new URLSearchParams({ limit: "6" })).catch((e) => { errors.push(e?.message || "调用记录"); return { logs: [] as LogEntry[], total: 0, hasMore: false }; }),
       ]);
+      if (seq !== loadSeq) return;
       providers = p;
       report = r;
       routeStats = rs;
       recent = logs.logs || [];
+      if (errors.length === 4) {
+        error = `数据加载失败：${errors[0]}`;
+      }
     } catch (err: any) {
+      if (seq !== loadSeq) return;
       error = err?.message || "加载失败";
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
   $effect(() => {
-    loadAll();
+    const hours = rangeHours;
+    loadAll(hours);
   });
 
   // ---- Derived metrics ----
@@ -153,24 +163,36 @@
   });
 
   // ---- CSV 导出 ----
+  function csvCell(val: string | number): string {
+    let s = String(val);
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+    if (/[",\r\n]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  }
+
   function exportCsv() {
     if (!report) return;
     const lines: string[] = [];
     lines.push(`${hourly ? "时间" : "日期"},调用次数,Token`);
     // 小时序列按用户本地时区导出（含日期，便于表格排序）
-    for (const d of report.series) lines.push(`${hourly ? formatDateTimeLocal(d.date) : d.date},${d.calls},${d.tokens}`);
+    for (const d of report.series) lines.push(`${csvCell(hourly ? formatDateTimeLocal(d.date) : d.date)},${d.calls},${d.tokens}`);
     lines.push("");
     lines.push("模型,调用次数,Token");
-    for (const m of report.byModel) lines.push(`${m.model},${m.calls},${m.tokens}`);
+    for (const m of report.byModel) lines.push(`${csvCell(m.model)},${m.calls},${m.tokens}`);
     lines.push("");
     lines.push("密钥名称,调用次数,Token");
-    for (const k of report.byKey) lines.push(`${k.keyName},${k.calls},${k.tokens}`);
+    for (const k of report.byKey) lines.push(`${csvCell(k.keyName)},${k.calls},${k.tokens}`);
     const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `vega-usage-report-${hourly ? `${rangeHours}h` : `${rangeDays}d`}.csv`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   // ---- Refresh ----
@@ -194,7 +216,7 @@
     <p class="lead">网关实时运行状态与用量报表</p>
   </div>
   <div class="actions">
-    <CustomSelect options={rangeOptions} bind:value={rangeHours} onchange={() => loadAll()} />
+    <CustomSelect options={rangeOptions} bind:value={rangeHours} />
     <button class="btn btn-ghost" onclick={refresh} disabled={refreshing}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
         <path d="M21 12a9 9 0 1 1-2.64-6.36" />
@@ -262,7 +284,7 @@
         </span>
       </div>
       <div class="kpi-val">{formatLatency(latencyMs)}</div>
-      <div class="kpi-sub"><span style="color:var(--success)">● 真实 duration_ms</span></div>
+      <div class="kpi-sub"><span style="color:var(--success)">● {routeStats && routeStats.periodHours < rangeHours ? `近 ${Math.round(routeStats.periodHours / 24)} 天真实样本` : "真实 duration_ms"}</span></div>
     </div>
   </div>
 

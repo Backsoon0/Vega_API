@@ -6,7 +6,7 @@
 
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { streamText, generateText } from 'ai';
+import { streamText, generateText, jsonSchema } from 'ai';
 import type { Env } from '../../types.js';
 import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel, getPublicModels } from '../../router.js';
@@ -37,6 +37,7 @@ import {
 	normalizeStreamDeltaReasoning,
 	normalizeMessageReasoning,
 } from '../../google-thinking.js';
+import { normalizeOpenAIBaseUrl } from '../v1/upstream-util.js';
 
 export const anthropicMessagesRoutes = new Hono<{ Bindings: Env }>();
 
@@ -232,8 +233,8 @@ async function handleAnthropicDirectStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const apiKey = provider.provider.config.apiKey;
-	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
-	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
+	const rawBaseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
+	const baseUrl = skipVersioning ? rawBaseUrl.replace(/\/+$/, '') : normalizeOpenAIBaseUrl(rawBaseUrl);
 
 	let upstreamBody = anthropicToOpenAI(body);
 	upstreamBody.stream = true;
@@ -583,8 +584,8 @@ async function handleAnthropicDirectNonStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const apiKey = provider.provider.config.apiKey;
-	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
-	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
+	const rawBaseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
+	const baseUrl = skipVersioning ? rawBaseUrl.replace(/\/+$/, '') : normalizeOpenAIBaseUrl(rawBaseUrl);
 
 	const upstreamBody = anthropicToOpenAI(body);
 	(upstreamBody as any).model = rawModelId;
@@ -681,6 +682,34 @@ async function handleAnthropicStream(
 	const timeouts = getUpstreamTimeouts(env);
 	const connectTimeout = createUpstreamTimeout(timeouts.connectTimeoutMs, 'first_chunk');
 
+	// Convert Anthropic tools + tool_choice + thinking for AI SDK v7
+	const aiSdkTools: Record<string, { description?: string; inputSchema: ReturnType<typeof jsonSchema> }> = {};
+	if (Array.isArray(body.tools)) {
+		for (const t of body.tools as Array<any>) {
+			if (t?.name) {
+				const schema = t.input_schema && typeof t.input_schema === 'object'
+					? t.input_schema
+					: { type: 'object', properties: {} };
+				aiSdkTools[String(t.name)] = {
+					description: typeof t.description === 'string' ? t.description : undefined,
+					inputSchema: jsonSchema(schema),
+				};
+			}
+		}
+	}
+	const toolsArg = Object.keys(aiSdkTools).length > 0 ? aiSdkTools : undefined;
+	let toolChoiceArg: unknown;
+	if (body.tool_choice && typeof body.tool_choice === 'object') {
+		const tc = body.tool_choice as Record<string, any>;
+		if (tc.type === 'auto') toolChoiceArg = 'auto';
+		else if (tc.type === 'any') toolChoiceArg = 'required';
+		else if (tc.type === 'none') toolChoiceArg = 'none';
+		else if (tc.type === 'tool' && tc.name) toolChoiceArg = { type: 'tool', toolName: String(tc.name) };
+	}
+	const providerOptions = body.thinking && typeof body.thinking === 'object'
+		? { anthropic: { thinking: body.thinking as any } }
+		: undefined;
+
 	const result = streamText({
 		model,
 		messages: messages as any,
@@ -689,58 +718,65 @@ async function handleAnthropicStream(
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,
 		stopSequences: body.stop_sequences as string[] | undefined,
+		tools: toolsArg as any,
+		toolChoice: toolChoiceArg as any,
+		providerOptions,
 		headers: buildExtraBodyHeaders(body),
 		abortSignal: anySignal(connectTimeout.controller.signal, clientSignal),
 	});
 
-	// Prefetch first part from AI SDK stream to detect early errors (rate limits, quota).
-	// If the first part is an error, we throw so the failover loop can try the next provider.
+	// Prefetch until first substantive part (skip ai@7 synchronous start/start-step events)
 	const streamIterator = result.fullStream[Symbol.asyncIterator]();
-	let firstPart: any = null;
+	const prefetchedParts: any[] = [];
 	let prefetchError: string | null = null;
+	let prefetchErrorStatus: number | undefined;
+	const META_PARTS = new Set(['start', 'start-step', 'text-start', 'reasoning-start']);
 
 	try {
-		const { value, done } = await streamIterator.next();
-		connectTimeout.clear(); // Connected successfully — cancel timeout
-		if (!done && value) {
-			firstPart = value;
+		while (true) {
+			const { value, done } = await streamIterator.next();
+			if (done) break;
+			if (!value) continue;
 			if (value.type === 'error') {
 				prefetchError = value.error instanceof Error
 					? value.error.message
 					: typeof value.error === 'string'
 						? value.error
 						: JSON.stringify(value.error);
+				if (typeof (value.error as any)?.statusCode === 'number') {
+					prefetchErrorStatus = (value.error as any).statusCode;
+				}
+				break;
 			}
+			prefetchedParts.push(value);
+			if (!META_PARTS.has(value.type)) break;
 		}
+		connectTimeout.clear(); // Connected and received first substantive chunk
 	} catch (err) {
 		connectTimeout.clear(); // Timeout fired or connection error
 		throw connectTimeout.classifyError(err, clientSignal);
 	}
 
 	if (prefetchError) {
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: prefetchError.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw new Error(`Upstream stream error: ${prefetchError}`);
+		// Failure usage is recorded once by the failover loop's catch (single choke point).
+		const err = new Error(`Upstream stream error: ${prefetchError}`) as Error & { statusCode?: number };
+		if (prefetchErrorStatus !== undefined) err.statusCode = prefetchErrorStatus;
+		throw err;
 	}
 
-	// Wrap iterator to prepend the already-consumed first part seamlessly
+	// Wrap iterator to replay all buffered prefetched parts seamlessly
 	const parts: AsyncIterable<any> = {
 		[Symbol.asyncIterator]() {
-			let prefetched = firstPart === null;
+			let idx = 0;
 			return {
 				async next() {
-					if (!prefetched) {
-						prefetched = true;
-						return { value: firstPart!, done: false };
+					if (idx < prefetchedParts.length) {
+						return { value: prefetchedParts[idx++], done: false };
 					}
 					return streamIterator.next();
-				}
+				},
 			};
-		}
+		},
 	};
 
 	const encoder = new TextEncoder();
@@ -968,6 +1004,7 @@ async function handleAnthropicStream(
 				);
 			}
 		} catch (err) {
+			streamError = true;
 			const errMsg = err instanceof Error
 				? err.message
 				: typeof err === 'string'
@@ -1032,6 +1069,33 @@ async function handleAnthropicNonStream(
 
 	const timeouts = getUpstreamTimeouts(env);
 	const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');
+	const aiSdkTools: Record<string, { description?: string; inputSchema: ReturnType<typeof jsonSchema> }> = {};
+	if (Array.isArray(body.tools)) {
+		for (const t of body.tools as Array<any>) {
+			if (t?.name) {
+				const schema = t.input_schema && typeof t.input_schema === 'object'
+					? t.input_schema
+					: { type: 'object', properties: {} };
+				aiSdkTools[String(t.name)] = {
+					description: typeof t.description === 'string' ? t.description : undefined,
+					inputSchema: jsonSchema(schema),
+				};
+			}
+		}
+	}
+	const toolsArg = Object.keys(aiSdkTools).length > 0 ? aiSdkTools : undefined;
+	let toolChoiceArg: unknown;
+	if (body.tool_choice && typeof body.tool_choice === 'object') {
+		const tc = body.tool_choice as Record<string, any>;
+		if (tc.type === 'auto') toolChoiceArg = 'auto';
+		else if (tc.type === 'any') toolChoiceArg = 'required';
+		else if (tc.type === 'none') toolChoiceArg = 'none';
+		else if (tc.type === 'tool' && tc.name) toolChoiceArg = { type: 'tool', toolName: String(tc.name) };
+	}
+	const providerOptions = body.thinking && typeof body.thinking === 'object'
+		? { anthropic: { thinking: body.thinking as any } }
+		: undefined;
+
 	const result = await generateText({
 		model,
 		messages: messages as any,
@@ -1040,6 +1104,9 @@ async function handleAnthropicNonStream(
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,
 		stopSequences: body.stop_sequences as string[] | undefined,
+		tools: toolsArg as any,
+		toolChoice: toolChoiceArg as any,
+		providerOptions,
 		headers: buildExtraBodyHeaders(body),
 		abortSignal: anySignal(responseTimeout.controller.signal, clientSignal),
 	}).catch((err) => {
@@ -1233,27 +1300,30 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 				const type = candidate.provider.type;
 				const useDirect = type === 'openai' || type === 'google_ai_studio' || type === 'vertex_ai';
 
-				let normModelId = rawModelId;
-				let directProvider: ProviderMatch = candidate;
+				const targetModel = candidate.matchedModel || rawModelId;
+				let normModelId = targetModel;
+				let directProvider: ProviderMatch = { ...candidate, matchedModel: targetModel };
 				let skipVersioning = false;
 
 				if (type === 'google_ai_studio') {
 					skipVersioning = true;
-					normModelId = rawModelId.replace(/^(google\/|models\/)+/, '');
+					normModelId = targetModel.replace(/^(google\/|models\/)+/, '');
 					directProvider = {
 						...candidate,
+						matchedModel: normModelId,
 						provider: { ...candidate.provider, config: { ...candidate.provider.config, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' } },
 					};
 				} else if (type === 'vertex_ai') {
 					skipVersioning = true;
-					normModelId = normModelId.startsWith('google/') ? normModelId : 'google/' + normModelId;
+					const cleanedModel = targetModel.replace(/^(google\/|models\/)+/, '');
+					normModelId = targetModel.startsWith('google/') ? targetModel : 'google/' + cleanedModel;
 					const cfg = candidate.provider.config;
 					const loc = cfg.location || 'global';
 					const vConfig: Record<string, string> = { ...cfg, baseUrl: `https://aiplatform.googleapis.com/v1/projects/${cfg.projectId}/locations/${loc}/endpoints/openapi` };
 					if (!isVertexApiKeyMode(cfg)) {
 						vConfig.apiKey = await getVertexAccessToken(cfg);
 					}
-					directProvider = { ...candidate, provider: { ...candidate.provider, config: vConfig } };
+					directProvider = { ...candidate, matchedModel: cleanedModel, provider: { ...candidate.provider, config: vConfig } };
 				}
 
 				const response = isStream
@@ -1311,6 +1381,19 @@ anthropicMessagesRoutes.post('/v1/messages', async (c: Context<{ Bindings: Env }
 						? err
 						: JSON.stringify(err);
 				const errStatus = typeof (err as any)?.statusCode === 'number' ? (err as any).statusCode : undefined;
+				if (errStatus !== undefined && FATAL_4XX.has(errStatus)) {
+					if (execCtx) {
+						execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, rawModelId, ip,
+							{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+							{ errorType: 'upstream_error', errorMessage: errMsg.slice(0, 300) },
+							0, 0, clientKeyName));
+					}
+					fatalResponse = new Response(toJsonErrorBody(errMsg, `Upstream ${errStatus}`, 'anthropic', errStatus), {
+						status: errStatus,
+						headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId, 'anthropic-version': '2023-06-01' }, errStatus),
+					});
+					break;
+				}
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
 				lastErrorStatus = timedOut ? 504 : (errStatus ?? 503);
 				lastErrorWasTimeout = timedOut;

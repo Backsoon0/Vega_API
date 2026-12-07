@@ -198,6 +198,10 @@ export async function runProviderFailover(opts: RunFailoverOptions): Promise<Res
 			recordCBSuccess(candidate.provider.id);
 			return response;
 		} catch (err) {
+			// Client disconnected — never failover and never trip the circuit breaker.
+			if (clientSignal.aborted) {
+				return new Response(null, { status: 499 });
+			}
 			const isUpstream = err instanceof UpstreamHttpError;
 			const status = isUpstream ? err.status : 503;
 			const errText = isUpstream

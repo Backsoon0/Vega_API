@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isAuthenticated, checkAuth } from "$lib/api";
+  import { authToken, checkAuth } from "$lib/api";
   import { page } from "$app/stores";
   import { goto } from "$app/navigation";
   import Sidebar from "$lib/Sidebar.svelte";
@@ -36,8 +36,10 @@
     mobileOpen = true;
   }
 
+  let refreshKey = $state(0);
   function refresh() {
-    toasts.show("数据已刷新");
+    refreshKey += 1;
+    toasts.show("已刷新页面数据");
   }
 
   const TAB_ITEMS = [
@@ -52,27 +54,46 @@
     return $page.url.pathname.startsWith(href);
   }
 
-  $effect(() => {
-    isDashboard = $page.url.pathname.startsWith("/dashboard");
+  let authCheckSeq = 0;
 
-    if ($page.url.pathname === "/" && isAuthenticated()) {
+  $effect(() => {
+    const token = $authToken;
+    const onDashboard = $page.url.pathname.startsWith("/dashboard");
+    isDashboard = onDashboard;
+
+    if ($page.url.pathname === "/" && token) {
       goto("/dashboard");
       return;
     }
 
-    if (isDashboard) {
-      // Only check auth if we don't already know we're authenticated
+    if (onDashboard) {
+      if (!token) {
+        authed = false;
+        checking = true;
+        goto("/");
+        return;
+      }
       if (authed) {
         checking = false;
         return;
       }
-      checkAuth().then((ok) => {
-        authed = ok;
-        checking = false;
-        if (!ok) {
-          window.location.href = "/";
-        }
-      });
+      const seq = ++authCheckSeq;
+      checking = true;
+      checkAuth()
+        .then((ok) => {
+          if (seq !== authCheckSeq) return;
+          authed = ok;
+          if (!ok) {
+            goto("/");
+            return;
+          }
+          checking = false;
+        })
+        .catch(() => {
+          if (seq !== authCheckSeq) return;
+          authed = false;
+          goto("/");
+        });
     } else {
       checking = false;
     }
@@ -132,7 +153,9 @@
               </div>
             </div>
           {:else}
-            {@render children()}
+            {#key refreshKey}
+              {@render children()}
+            {/key}
           {/if}
         </div>
       </main>

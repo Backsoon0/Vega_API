@@ -36,7 +36,7 @@
 	let lastRefreshed = $state("");
 	let periodHours = $state(24);
 	let routeStats = $state<RouteStatsResponse | null>(null);
-	let statsInitialized = false;
+	let statsAbortController: AbortController | null = null;
 
 	let query = $state("");
 	let providerFilter = $state<string>("all");
@@ -97,30 +97,40 @@
 		}
 	}
 
-	async function loadStats() {
+	async function loadStats(hours = periodHours) {
+		statsAbortController?.abort();
+		const controller = new AbortController();
+		statsAbortController = controller;
 		statsLoading = true;
 		statsError = "";
 		try {
-			routeStats = await getRouteStats(periodHours);
+			routeStats = await getRouteStats(hours, controller.signal);
 		} catch (err: any) {
+			if (err?.name === "AbortError") return;
 			statsError = err?.message || "加载路由统计失败";
 		} finally {
-			statsLoading = false;
+			if (statsAbortController === controller) {
+				statsLoading = false;
+			}
 		}
 	}
 
 	async function loadAll() {
-		await Promise.all([loadRoutes(), loadStats()]);
+		await Promise.all([loadRoutes(), loadStats(periodHours)]);
 	}
 
-	$effect(() => { loadAll(); });
+	$effect(() => {
+		loadRoutes();
+		return () => {
+			clearTimeout(copiedTimer);
+		};
+	});
 	$effect(() => {
 		const hours = periodHours;
-		if (!statsInitialized) {
-			statsInitialized = true;
-			return;
-		}
-		if (hours) loadStats();
+		loadStats(hours);
+		return () => {
+			statsAbortController?.abort();
+		};
 	});
 
 	const filtered = $derived(filterModels(models, { query, status: statusFilter, mode: modeFilter, provider: providerFilter }));
@@ -326,7 +336,11 @@
 				<span style="font-size:12px;color:var(--muted)">平均 {formatLatency(routeStats?.overview.averageLatencyMs ?? null)}</span>
 			</div>
 			<div style="padding:18px 20px;flex:1;display:flex;flex-direction:column;justify-content:center">
-				{#if !routeStats || chartProviders.length === 0 || chartPoints.length === 0}
+				{#if statsLoading && !routeStats}
+					<div style="height:200px;display:grid;place-items:center"><Spinner /></div>
+				{:else if statsError && !routeStats}
+					<div class="empty" style="min-height:200px;display:grid;place-items:center;padding:24px">{statsError}</div>
+				{:else if !routeStats || chartProviders.length === 0 || chartPoints.length === 0}
 					<div class="empty" style="min-height:200px;display:grid;place-items:center;padding:24px">暂无数据</div>
 				{:else}
 					<EChart option={latencyOption} height={200} />
@@ -426,7 +440,7 @@
 									{#if providerExpanded}
 										<div class="rt-prov-detail">
 											<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px 20px;font-size:12px">
-												<div><div style="color:var(--muted);margin-bottom:2px">Provider</div><div style="color:var(--primary);font-weight:500;word-break:break-all">{p.name}</div></div>
+												<div><div style="color:var(--muted);margin-bottom:2px">Provider</div><div style="color:var(--fg);font-weight:500;word-break:break-all">{p.name}</div></div>
 												<div><div style="color:var(--muted);margin-bottom:2px">ID</div><div style="color:var(--fg-2);font-family:var(--font-mono);word-break:break-all">{p.id}</div></div>
 												<div><div style="color:var(--muted);margin-bottom:2px">Type</div><div style="color:var(--fg-2);font-family:var(--font-mono);text-transform:uppercase">{p.type}</div></div>
 												<div><div style="color:var(--muted);margin-bottom:2px">Weight</div><div style="color:var(--fg-2);font-family:var(--font-mono)">{p.weight}</div></div>

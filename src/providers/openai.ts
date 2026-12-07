@@ -8,7 +8,8 @@ import type { Model } from '../types.js';
 const DEFAULT_UPSTREAM = 'https://api.openai.com/v1';
 
 function buildUpstreamUrl(config: Record<string, string>): string {
-  return config.baseUrl || DEFAULT_UPSTREAM;
+  const base = (config.baseUrl || DEFAULT_UPSTREAM).replace(/\/+$/, '');
+  return /\/v\d+$/.test(base) ? base : `${base}/v1`;
 }
 
 /**

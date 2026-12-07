@@ -28,6 +28,10 @@ function clearToken() {
   localStorage.removeItem('admin_token');
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('vega:unauthorized', () => clearToken());
+}
+
 function isAuthenticated() {
   return !!_authToken;
 }
@@ -314,6 +318,9 @@ export async function getProviderModels(providerId: string): Promise<string[]> {
 	const headers: Record<string, string> = {};
 	if (_authToken) headers['Authorization'] = `Bearer ${_authToken}`;
 	const resp = await fetch(`/admin/playground/models/${encodeURIComponent(providerId)}`, { headers });
+	if (resp.status === 401) {
+		clearToken();
+	}
 	if (!resp.ok) throw new Error(`Failed to fetch models: ${resp.status}`);
 	const data = await resp.json();
 	return data.models || [];
@@ -364,6 +371,9 @@ export async function* playgroundChat(
 	});
 
 	if (!resp.ok) {
+		if (resp.status === 401) {
+			clearToken();
+		}
 		let err: any;
 		try { err = await resp.json(); } catch { err = {}; }
 		throw new Error(err.error || `HTTP ${resp.status}`);
@@ -384,7 +394,10 @@ export async function* playgroundChat(
 		return;
 	}
 
-	const reader = resp.body!.getReader();
+	if (!resp.body) {
+		throw new Error('Upstream returned an empty stream body');
+	}
+	const reader = resp.body.getReader();
 	const decoder = new TextDecoder();
 	let buf = '';
 
@@ -403,6 +416,14 @@ export async function* playgroundChat(
 					yield JSON.parse(line) as PlaygroundChatEvent;
 				} catch { /* skip invalid lines */ }
 			}
+		}
+		// Flush remaining multi-byte UTF-8 sequence and trailing NDJSON line
+		buf += decoder.decode();
+		const tail = buf.trim();
+		if (tail) {
+			try {
+				yield JSON.parse(tail) as PlaygroundChatEvent;
+			} catch { /* skip incomplete trailing line */ }
 		}
 	} finally {
 		reader.releaseLock();

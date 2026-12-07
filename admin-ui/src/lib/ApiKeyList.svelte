@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { getApiKeys, createApiKey, deleteApiKey, renameApiKey, updateApiKeyQuota, deleteLegacyKey, migrateLegacyKey, type ApiKeyInfo, type ApiKeyQuotaInput } from "$lib/api";
+	import { copyToClipboard } from "$lib/utils";
 	import { toasts } from "$lib/toast-store";
 	import Spinner from "$lib/Spinner.svelte";
 
 	let keys = $state<ApiKeyInfo[]>([]);
 	let hasLegacyKey = $state(false);
 	let loading = $state(true);
+	let saving = $state(false);
 	let showInput = $state(false);
 	let newKeyName = $state('');
 	let newKeyValue = $state('');
@@ -14,7 +16,8 @@
 	let newQuotaPeriod = $state<'day' | 'month'>('day');
 	let revealedKey = $state('');
 	let revealedName = $state('');
-	let copying = $state(false);
+	let copied = $state(false);
+	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let renamingId = $state(0);
 	let renameName = $state('');
 	let quotaId = $state(0);
@@ -68,11 +71,13 @@
 	}
 
 	async function handleGenerate() {
+		if (saving) return;
 		const name = newKeyName.trim();
 		if (!name) {
 			toasts.show('请输入密钥名称', 'error');
 			return;
 		}
+		saving = true;
 		try {
 			const quota = buildQuota();
 			const result = await createApiKey(name, undefined, true, quota);
@@ -86,10 +91,13 @@
 			await load();
 		} catch (err: any) {
 			toasts.show(err.message, 'error');
+		} finally {
+			saving = false;
 		}
 	}
 
 	async function handleSet() {
+		if (saving) return;
 		const name = newKeyName.trim();
 		const k = newKeyValue.trim();
 		if (!name) {
@@ -100,6 +108,7 @@
 			toasts.show('API Key 至少需要 8 个字符', 'error');
 			return;
 		}
+		saving = true;
 		try {
 			const quota = buildQuota();
 			const result = await createApiKey(name, k, undefined, quota);
@@ -114,6 +123,8 @@
 			await load();
 		} catch (err: any) {
 			toasts.show(err.message, 'error');
+		} finally {
+			saving = false;
 		}
 	}
 
@@ -216,15 +227,15 @@
 	}
 
 	async function handleCopy() {
-		copying = true;
-		try {
-			await navigator.clipboard.writeText(revealedKey);
-			toasts.show('已复制到剪贴板');
-		} catch {
+		const ok = await copyToClipboard(revealedKey);
+		if (!ok) {
 			toasts.show('复制失败，请手动选择复制', 'error');
-		} finally {
-			copying = false;
+			return;
 		}
+		copied = true;
+		toasts.show('已复制到剪贴板');
+		clearTimeout(copyTimer);
+		copyTimer = setTimeout(() => { copied = false; }, 1500);
 	}
 
 	function handleCancelInput() {
@@ -235,7 +246,10 @@
 		newQuotaTokens = '';
 	}
 
-	$effect(() => { load(); });
+	$effect(() => {
+		load();
+		return () => clearTimeout(copyTimer);
+	});
 
 	function fmtDate(iso: string | null): string {
 		if (!iso) return '—';
@@ -326,7 +340,7 @@
 							{:else}
 								<span style="color:{k.quotaCalls == null && k.quotaTokens == null ? 'var(--muted)' : (isQuotaExceeded(k) ? 'var(--danger)' : 'var(--fg-2)')}">
 									{#if k.quotaCalls != null || k.quotaTokens != null}
-										<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" style="vertical-align:-1px;margin-right:3px"><path d="M12 2 4 5v6c0 5.25 3.4 10.74 8 11 4.6-.26 8-5.75 8-11V5z" /></svg>
+										<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" style="display:inline-block;vertical-align:-1px;margin-right:3px"><path d="M12 2 4 5v6c0 5.25 3.4 10.74 8 11 4.6-.26 8-5.75 8-11V5z" /></svg>
 									{/if}
 									{quotaSummary(k)}
 								</span>
@@ -370,7 +384,7 @@
 				<span style="font-size:11.5px;color:var(--muted)">配额可稍后在密钥列表中随时修改</span>
 				<div class="row">
 					<button class="btn btn-ghost btn-sm" onclick={handleCancelInput}>取消</button>
-					<button class="btn btn-primary btn-sm" onclick={() => newKeyValue.trim() ? handleSet() : handleGenerate()}>创建</button>
+					<button class="btn btn-primary btn-sm" disabled={saving} onclick={() => newKeyValue.trim() ? handleSet() : handleGenerate()}>{saving ? '创建中...' : '创建'}</button>
 				</div>
 			</div>
 		</div>
@@ -385,8 +399,8 @@
 					<code style="font-size:13px;color:var(--warning);font-family:var(--font-mono);word-break:break-all;line-height:1.4">{revealedKey}</code>
 				</div>
 				<div class="row">
-					<button class="icon-btn" style="width:32px;height:32px" title="复制" onclick={handleCopy} disabled={copying}>
-						{#if copying}
+					<button class="icon-btn" style="width:32px;height:32px" title="复制" onclick={handleCopy}>
+						{#if copied}
 							<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5" /></svg>
 						{:else}
 							<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>

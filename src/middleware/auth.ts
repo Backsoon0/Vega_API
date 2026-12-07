@@ -4,7 +4,7 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import type { Env, ClientKeyRecord } from '../types.js';
 import { getClientApiKey, getAdminPasswordHash, findApiKeyNameByHash, hasAnyApiKeys, getKeyUsageByName } from '../config.js';
-import { hashKey } from '../crypto.js';
+import { hashKey, timingSafeEqual, verifyAdminToken } from '../crypto.js';
 
 // ---- In-memory cache for hot-path auth lookups ----
 // Avoids D1 reads on every request. TTL balances freshness vs latency.
@@ -14,15 +14,19 @@ const authCache = new Map<string, { record: ClientKeyRecord; expiresAt: number }
 let anyKeysCached: boolean | null = null;
 let anyKeysExpiresAt = 0;
 
-// Request-scoped key attribution: middleware stores the matched key record keyed
-// by the raw Request, so route handlers can read the name (and, for quota, the
-// record) without mutating the shared `env` object (which would leak values
-// across concurrent requests on one isolate).
-const clientKeyRecords = new WeakMap<Request, ClientKeyRecord>();
+interface ClientAuthContext {
+	name: string;
+	record: ClientKeyRecord | null;
+}
+
+// Request-scoped key attribution: middleware stores the matched key attribution
+// keyed by the raw Request, so route handlers can read the name (including
+// legacy/env keys) and quota record without mutating the shared `env` object.
+const clientAuthContexts = new WeakMap<Request, ClientAuthContext>();
 
 /** Read the client key name attributed to this request ('' if public/unknown). */
 export function getClientKeyName(request: Request): string {
-	return clientKeyRecords.get(request)?.name ?? '';
+	return clientAuthContexts.get(request)?.name ?? '';
 }
 
 /**
@@ -30,7 +34,7 @@ export function getClientKeyName(request: Request): string {
  * this request. Returns null for legacy/env/public keys (no per-key quota).
  */
 export function getClientKeyRecord(request: Request): ClientKeyRecord | null {
-	return clientKeyRecords.get(request) ?? null;
+	return clientAuthContexts.get(request)?.record ?? null;
 }
 
 function getCachedKeyRecord(hash: string): ClientKeyRecord | null {
@@ -86,6 +90,7 @@ async function cachedFindApiKeyByHash(env: Env, keyHash: string): Promise<Client
 
 async function cachedHasAnyApiKeys(env: Env): Promise<boolean> {
 	if (anyKeysCached !== null && Date.now() < anyKeysExpiresAt) return anyKeysCached;
+	// Fail-closed: if the DB query throws, let it propagate rather than caching `false`.
 	const result = await hasAnyApiKeys(env);
 	anyKeysCached = result;
 	anyKeysExpiresAt = Date.now() + AUTH_CACHE_TTL_MS;
@@ -119,7 +124,7 @@ export async function checkClientAuth(c: Context<{ Bindings: Env }>): Promise<{ 
 
 	// 1. Check legacy single key (config.client_api_key)
 	const kvKey = await getClientApiKey(env);
-	if (kvKey && providedKey === kvKey) {
+	if (kvKey && providedKey && timingSafeEqual(providedKey, kvKey)) {
 		return { name: '(默认密钥)', record: null };
 	}
 
@@ -139,10 +144,9 @@ export async function checkClientAuth(c: Context<{ Bindings: Env }>): Promise<{ 
 	//     the provided key didn't match any of them, so this is NOT public mode.
 	if (await cachedHasAnyApiKeys(env)) return null;
 
-	// 4. Fall back to env.OPENAI_API_KEY
+	// 4. Fall back to env.OPENAI_API_KEY (supports all client key headers/query)
 	if (env.OPENAI_API_KEY) {
-		const auth = c.req.header('Authorization') || '';
-		if (auth === `Bearer ${env.OPENAI_API_KEY}`) {
+		if (providedKey && timingSafeEqual(providedKey, env.OPENAI_API_KEY)) {
 			return { name: '(环境变量密钥)', record: null };
 		}
 		return null;
@@ -152,13 +156,14 @@ export async function checkClientAuth(c: Context<{ Bindings: Env }>): Promise<{ 
 	return { name: '', record: null };
 }
 
-/** Validate admin token (SHA-256 hash) for /admin/* routes. */
+/** Validate signed expiring admin session token for /admin/* routes. */
 export async function requireAdminAuth(c: Context<any>): Promise<boolean> {
 	const auth = c.req.header('Authorization') || '';
-	const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+	const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 	if (!token) return false;
 	const storedHash = await getAdminPasswordHash(c.env);
-	return !!(storedHash && token === storedHash);
+	if (!storedHash) return false;
+	return verifyAdminToken(c.env, token, storedHash);
 }
 
 /**
@@ -168,7 +173,8 @@ export async function requireAdminAuth(c: Context<any>): Promise<boolean> {
  */
 async function checkKeyQuota(c: Context<{ Bindings: Env }>, record: ClientKeyRecord): Promise<Response | null> {
 	const { quotaCalls, quotaTokens, quotaPeriod, name } = record;
-	if (!quotaCalls && !quotaTokens) return null;
+	// Check explicit null/undefined — a quota of `0` MUST block all requests, not allow unlimited!
+	if (quotaCalls == null && quotaTokens == null) return null;
 
 	const usage = await getKeyUsageByName(c.env, name, quotaPeriod);
 
@@ -199,20 +205,28 @@ async function checkKeyQuota(c: Context<{ Bindings: Env }>, record: ClientKeyRec
 }
 
 /** Hono middleware: returns 401 if client auth fails, 429 if the key's quota is
- * exceeded. Stores the matched key record keyed by the raw Request (WeakMap) —
- * never on the shared env object. */
+ * exceeded, or 503 if the auth backend is temporarily unavailable (fail-closed).
+ * Stores the matched key attribution keyed by the raw Request (WeakMap). */
 export function clientAuthMiddleware(): MiddlewareHandler<{ Bindings: Env }> {
 	return async (c, next) => {
-		const auth = await checkClientAuth(c);
+		let auth: { name: string; record: ClientKeyRecord | null } | null;
+		try {
+			auth = await checkClientAuth(c);
+		} catch (err) {
+			console.error('Client auth backend error (fail-closed):', (err as Error)?.message || err);
+			return c.json({ error: { message: 'Authentication service temporarily unavailable', type: 'server_error' } }, 503);
+		}
 		if (auth === null) {
 			return c.json({ error: { message: 'Unauthorized' } }, 401);
 		}
 		if (auth.record) {
 			const quotaBlocked = await checkKeyQuota(c, auth.record);
 			if (quotaBlocked) return quotaBlocked;
-			clientKeyRecords.set(c.req.raw, auth.record);
+		}
+		if (auth.name || auth.record) {
+			clientAuthContexts.set(c.req.raw, auth);
 		} else {
-			clientKeyRecords.delete(c.req.raw);
+			clientAuthContexts.delete(c.req.raw);
 		}
 		return next();
 	};

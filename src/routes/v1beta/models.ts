@@ -42,13 +42,19 @@ v1betaModelRoutes.get('/models', async (c: Context<{ Bindings: Env }>) => {
 	return c.json({ models: geminiModels });
 });
 
-// GET /v1beta/models/:modelId — Single model details
-v1betaModelRoutes.get('/models/:modelId', async (c: Context<{ Bindings: Env }>) => {
+// GET /v1beta/models/:modelId — Single model details (supports slash-containing IDs)
+v1betaModelRoutes.get('/models/:modelId{.+}', async (c: Context<{ Bindings: Env }>) => {
 	const rawParam = c.req.param('modelId');
 	if (!rawParam) {
 		return c.json({ error: { message: 'Model ID is required', code: 400 } }, 400);
 	}
-	const modelId = decodeURIComponent(rawParam).replace(/^models\//, '');
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(rawParam);
+	} catch {
+		decoded = rawParam;
+	}
+	const modelId = decoded.replace(/^models\//, '');
 	const models = await getPublicModels(c.env);
 	const found = models.find((m) => m.id === modelId);
 	if (!found) {

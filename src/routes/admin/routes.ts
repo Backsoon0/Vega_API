@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env } from '../../types.js';
-import { getRouteTopology } from '../../router.js';
+import { getRouteTopology, loadProviders } from '../../router.js';
 import { getCircuitState } from '../../circuit-breaker.js';
 
 export const adminRouteTopologyRoutes = new Hono<{ Bindings: Env }>();
@@ -25,9 +25,9 @@ adminRouteTopologyRoutes.get('/routes', async (c: Context<{ Bindings: Env }>) =>
 });
 
 // GET /admin/routes/stats — real provider request/latency statistics from call_logs.
-// The aggregation uses provider_id directly from call_logs; no model→provider inference
-// is performed. A provider with no reliably attributable logs is returned with requestCount=0
-// and averageLatencyMs=null. The frontend renders null latency as “暂无数据”.
+// Uses loadProviders() so providers without static/live model lists (e.g. Anthropic
+// fallback providers) are still represented, and weights overview.averageLatencyMs
+// strictly by positive-duration samples (`duration_ms > 0`).
 adminRouteTopologyRoutes.get('/routes/stats', async (c: Context<{ Bindings: Env }>) => {
 	try {
 		const requestedHours = Number(c.req.query('hours') || '24');
@@ -40,39 +40,63 @@ adminRouteTopologyRoutes.get('/routes/stats', async (c: Context<{ Bindings: Env 
 		const fromIso = from.toISOString();
 		const toIso = to.toISOString();
 
-		const topology = await getRouteTopology(c.env);
+		const bucketCount = 12;
+		const bucketMs = (to.getTime() - from.getTime()) / bucketCount;
+
+		// Parallelize independent lookups (topology + provider list + 2 log aggregations).
+		const [topology, allProviders, rows, bucketRows] = await Promise.all([
+			getRouteTopology(c.env),
+			loadProviders(c.env),
+			c.env.DB.prepare(
+				`SELECT provider_id,
+				        COUNT(*) AS request_count,
+				        COUNT(CASE WHEN duration_ms > 0 THEN 1 END) AS latency_samples,
+				        AVG(CASE WHEN duration_ms > 0 THEN duration_ms END) AS avg_latency_ms
+				 FROM call_logs
+				 WHERE timestamp >= ? AND timestamp <= ?
+				 GROUP BY provider_id`,
+			)
+				.bind(fromIso, toIso)
+				.all<{
+					provider_id: string;
+					request_count: number;
+					latency_samples: number;
+					avg_latency_ms: number | null;
+				}>(),
+			c.env.DB.prepare(
+				`SELECT provider_id,
+				        FLOOR(((julianday(timestamp) - julianday(?)) * 86400000.0) / ?) AS bucket,
+				        COUNT(CASE WHEN duration_ms > 0 THEN 1 END) AS sample_count,
+				        AVG(CASE WHEN duration_ms > 0 THEN duration_ms END) AS avg_latency_ms
+				 FROM call_logs
+				 WHERE timestamp >= ? AND timestamp <= ?
+				 GROUP BY provider_id, bucket
+				 ORDER BY bucket ASC`,
+			)
+				.bind(fromIso, bucketMs, fromIso, toIso)
+				.all<{
+					provider_id: string;
+					bucket: number;
+					sample_count: number;
+					avg_latency_ms: number | null;
+				}>(),
+		]);
+
 		const providerMap = new Map<string, { id: string; name: string; type: string; enabled: boolean }>();
-		for (const model of topology.models) {
-			for (const provider of model.providers) {
-				if (!providerMap.has(provider.id)) {
-					providerMap.set(provider.id, {
-						id: provider.id,
-						name: provider.name,
-						type: provider.type,
-						enabled: provider.enabled,
-					});
-				}
-			}
+		for (const p of allProviders) {
+			providerMap.set(p.id, {
+				id: p.id,
+				name: p.name,
+				type: p.type,
+				enabled: p.enabled,
+			});
 		}
 
-		// call_logs stores the actual provider_id selected for each request, so this
-		// is a direct attribution rather than an estimate based on the model topology.
-		const rows = await c.env.DB.prepare(
-			`SELECT provider_id, COUNT(*) AS request_count,
-			        AVG(CASE WHEN duration_ms > 0 THEN duration_ms END) AS avg_latency_ms
-			 FROM call_logs
-			 WHERE timestamp >= ? AND timestamp <= ?
-			 GROUP BY provider_id`
-		).bind(fromIso, toIso).all<{
-			provider_id: string;
-			request_count: number;
-			avg_latency_ms: number | null;
-		}>();
-
-		const aggregate = new Map<string, { requests: number; latency: number | null }>();
+		const aggregate = new Map<string, { requests: number; latencySamples: number; latency: number | null }>();
 		for (const row of rows.results || []) {
 			aggregate.set(row.provider_id, {
 				requests: Number(row.request_count) || 0,
+				latencySamples: Number(row.latency_samples) || 0,
 				latency: row.avg_latency_ms == null ? null : Number(row.avg_latency_ms),
 			});
 		}
@@ -84,42 +108,36 @@ adminRouteTopologyRoutes.get('/routes/stats', async (c: Context<{ Bindings: Env 
 		}));
 
 		const trackedRequests = providers.reduce((sum, provider) => sum + provider.requestCount, 0);
-		const latencyWeighted = providers.reduce((sum, provider) => {
-			if (provider.averageLatencyMs == null || provider.requestCount === 0) return sum;
-			return sum + provider.averageLatencyMs * provider.requestCount;
-		}, 0);
-		const latencySamples = providers.reduce((sum, provider) =>
-			sum + (provider.averageLatencyMs == null ? 0 : provider.requestCount), 0);
+		let latencyWeighted = 0;
+		let latencySamples = 0;
+		for (const provider of providers) {
+			const agg = aggregate.get(provider.id);
+			if (agg && agg.latency != null && agg.latencySamples > 0) {
+				latencyWeighted += agg.latency * agg.latencySamples;
+				latencySamples += agg.latencySamples;
+			}
+		}
 
-		const healthyUpstreams = providers.filter((provider) =>
-			provider.enabled && getCircuitState(provider.id) === 'closed'
+		const healthyUpstreams = providers.filter(
+			(provider) => provider.enabled && getCircuitState(provider.id) === 'closed',
 		).length;
 
-		// 12 buckets for the selected period. Each bucket contains the average latency
-		// for providers that have directly attributable samples in that interval.
-		const bucketCount = 12;
-		const bucketMs = (to.getTime() - from.getTime()) / bucketCount;
-		const bucketRows = await c.env.DB.prepare(
-			`SELECT provider_id,
-			        CAST(((julianday(timestamp) - julianday(?)) * 86400000.0) / ? AS INTEGER) AS bucket,
-			        AVG(CASE WHEN duration_ms > 0 THEN duration_ms END) AS avg_latency_ms
-			 FROM call_logs
-			 WHERE timestamp >= ? AND timestamp <= ?
-			 GROUP BY provider_id, bucket
-			 ORDER BY bucket ASC`
-		).bind(fromIso, bucketMs, fromIso, toIso).all<{
-			provider_id: string;
-			bucket: number;
-			avg_latency_ms: number | null;
-		}>();
-
-		const bucketMap = new Map<string, Map<number, number | null>>();
+		// Merge clamped boundary buckets (e.g. timestamp === toIso) via weighted average
+		// instead of overwriting the last bucket.
+		const bucketAgg = new Map<string, Map<number, { sum: number; count: number }>>();
 		for (const row of bucketRows.results || []) {
-			if (!bucketMap.has(row.provider_id)) bucketMap.set(row.provider_id, new Map());
-			bucketMap.get(row.provider_id)!.set(
-				Math.min(Math.max(Number(row.bucket) || 0, 0), bucketCount - 1),
-				row.avg_latency_ms == null ? null : Number(row.avg_latency_ms),
-			);
+			const samples = Number(row.sample_count) || 0;
+			if (row.avg_latency_ms == null || samples <= 0) continue;
+			const idx = Math.min(Math.max(Math.floor(Number(row.bucket) || 0), 0), bucketCount - 1);
+			let provBuckets = bucketAgg.get(row.provider_id);
+			if (!provBuckets) {
+				provBuckets = new Map();
+				bucketAgg.set(row.provider_id, provBuckets);
+			}
+			const prev = provBuckets.get(idx) || { sum: 0, count: 0 };
+			prev.sum += Number(row.avg_latency_ms) * samples;
+			prev.count += samples;
+			provBuckets.set(idx, prev);
 		}
 
 		const trackedProviderIds = providers
@@ -128,7 +146,10 @@ adminRouteTopologyRoutes.get('/routes/stats', async (c: Context<{ Bindings: Env 
 		const points = Array.from({ length: bucketCount }, (_, index) => ({
 			timestamp: new Date(from.getTime() + index * bucketMs).toISOString(),
 			providers: Object.fromEntries(
-				trackedProviderIds.map((providerId) => [providerId, bucketMap.get(providerId)?.get(index) ?? null]),
+				trackedProviderIds.map((providerId) => {
+					const entry = bucketAgg.get(providerId)?.get(index);
+					return [providerId, entry && entry.count > 0 ? entry.sum / entry.count : null];
+				}),
 			),
 		}));
 

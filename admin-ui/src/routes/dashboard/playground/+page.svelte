@@ -207,6 +207,16 @@
 		if (restoreDone) saveState();
 	});
 
+	// Abort any active stream on unmount
+	$effect(() => {
+		return () => {
+			if (abortController) {
+				abortController.abort();
+				abortController = null;
+			}
+		};
+	});
+
 	// Auto-scroll on new messages / streaming deltas
 	function scrollToBottom() {
 		if (!messagesEl) return;
@@ -264,6 +274,10 @@
 	}
 
 	function selectModel(provider: Provider, model: string) {
+		if (streaming) {
+			toasts.show("正在生成回复，请先停止后再切换模型", "error");
+			return;
+		}
 		if (!provider.enabled) {
 			toasts.show(`提供商 "${provider.name}" 已禁用，请先在 API 设置中启用`, "error");
 			return;
@@ -287,6 +301,7 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
+		if (e.isComposing) return;
 		if (e.key === "Enter" && !e.shiftKey) {
 			e.preventDefault();
 			sendMessage();
@@ -393,6 +408,10 @@
 
 	async function regenerateAt(idx: number) {
 		if (streaming || !selectedProviderId || !selectedModel) return;
+		if (selectedProvider && !selectedProvider.enabled) {
+			toasts.show(`提供商 "${selectedProvider.name}" 已禁用`, "error");
+			return;
+		}
 		const msg = messages[idx];
 		if (!msg || msg.role !== "assistant") return;
 		messages[idx] = {

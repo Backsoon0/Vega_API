@@ -1,7 +1,7 @@
 import { env, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import worker from "../src";
-import { sha256 } from "../src/crypto";
+import { hashAdminPassword, issueAdminToken } from "../src/crypto";
 import { invalidateCaches } from "../src/router";
 import { pruneUsageHourly, USAGE_HOURLY_RETENTION_HOURS } from "../src/usage";
 
@@ -21,9 +21,9 @@ function isoDaysAgo(days) {
 }
 
 async function auth() {
-  const token = await sha256("usage-report-test-password");
-  await env.DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('admin_password', ?)").bind(token).run();
-  return token;
+  const stored = await hashAdminPassword("usage-report-test-password");
+  await env.DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('admin_password', ?)").bind(stored).run();
+  return issueAdminToken(env, stored);
 }
 
 beforeEach(async () => {

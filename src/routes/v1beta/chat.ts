@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { streamText, generateText } from 'ai';
+import { streamText, generateText, jsonSchema } from 'ai';
 import type { Env } from '../../types.js';
 import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel } from '../../router.js';
@@ -27,6 +27,7 @@ import {
 import { shouldUseAISDKForGoogleTools } from '../../google-tool-mode.js';
 import { getClientIp } from '../../request-util.js';
 import { handleV1BetaEmbed } from './embeddings.js';
+import { normalizeOpenAIBaseUrl } from '../v1/upstream-util.js';
 import {
 	getUpstreamTimeouts,
 	createUpstreamTimeout,
@@ -257,19 +258,24 @@ function geminiToAISDK(body: Record<string, unknown>): {
 }
 
 /**
- * Convert native Gemini tool declarations to an AI SDK ToolSet so the model can
+ * Convert native Gemini tool declarations to an AI SDK v7 ToolSet so the model can
  * invoke tools through the AI SDK provider.
  * Gemini: { tools: [{ functionDeclarations: [{ name, description, parameters }] }] }
  */
-function geminiToolsToAISDK(tools: unknown): Record<string, { description?: string; parameters?: unknown }> | undefined {
+function geminiToolsToAISDK(tools: unknown): Record<string, { description?: string; inputSchema: ReturnType<typeof jsonSchema> }> | undefined {
 	if (!Array.isArray(tools)) return undefined;
-	const result: Record<string, { description?: string; parameters?: unknown }> = {};
+	const result: Record<string, { description?: string; inputSchema: ReturnType<typeof jsonSchema> }> = {};
 	for (const block of tools) {
 		for (const fd of (block?.functionDeclarations as Array<any>) || []) {
-			if (fd?.name) result[fd.name] = {
-				description: typeof fd.description === 'string' ? fd.description : undefined,
-				parameters: fd.parameters ?? undefined,
-			};
+			if (fd?.name) {
+				const schema = fd.parameters && typeof fd.parameters === 'object'
+					? fd.parameters
+					: { type: 'object', properties: {} };
+				result[fd.name] = {
+					description: typeof fd.description === 'string' ? fd.description : undefined,
+					inputSchema: jsonSchema(schema),
+				};
+			}
 		}
 	}
 	return Object.keys(result).length > 0 ? result : undefined;
@@ -344,10 +350,8 @@ async function handleGeminiDirectStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const apiKey = provider.provider.config.apiKey;
-	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
-	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) {
-		baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
-	}
+	const rawBaseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
+	const baseUrl = skipVersioning ? rawBaseUrl.replace(/\/+$/, '') : normalizeOpenAIBaseUrl(rawBaseUrl);
 
 	let upstreamBody = geminiToOpenAI(body);
 	upstreamBody.stream = true;
@@ -646,8 +650,8 @@ async function handleGeminiDirectNonStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const apiKey = provider.provider.config.apiKey;
-	let baseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
-	if (!skipVersioning && !baseUrl.endsWith('/v1') && !baseUrl.endsWith('/v1/')) baseUrl = baseUrl.replace(/\/$/, '') + '/v1';
+	const rawBaseUrl = provider.provider.config.baseUrl || 'https://api.openai.com/v1';
+	const baseUrl = skipVersioning ? rawBaseUrl.replace(/\/+$/, '') : normalizeOpenAIBaseUrl(rawBaseUrl);
 
 	let upstreamBody = geminiToOpenAI(body);
 	(upstreamBody as any).model = rawModelId;
@@ -766,54 +770,60 @@ async function handleGeminiStream(
 		abortSignal: anySignal(connectTimeout.controller.signal, clientSignal),
 	});
 
-	// Prefetch first part from AI SDK stream to detect early errors (rate limits, quota).
-	// If the first part is an error, we throw so the failover loop can try the next provider.
+	// Prefetch until the first substantive part from AI SDK fullStream so
+	// connectTimeout actually covers upstream headers/first-chunk and early HTTP
+	// errors trigger failover (ai@7 synchronously emits `start` before fetch).
 	const streamIterator = result.fullStream[Symbol.asyncIterator]();
-	let firstPart: any = null;
+	const prefetchedParts: any[] = [];
 	let prefetchError: string | null = null;
+	let prefetchErrorStatus: number | undefined;
+	const META_PARTS = new Set(['start', 'start-step', 'text-start', 'reasoning-start']);
 
 	try {
-		const { value, done } = await streamIterator.next();
-		connectTimeout.clear();
-		if (!done && value) {
-			firstPart = value;
+		while (true) {
+			const { value, done } = await streamIterator.next();
+			if (done) break;
+			if (!value) continue;
 			if (value.type === 'error') {
 				prefetchError = value.error instanceof Error
 					? value.error.message
 					: typeof value.error === 'string'
 						? value.error
 						: JSON.stringify(value.error);
+				if (typeof (value.error as any)?.statusCode === 'number') {
+					prefetchErrorStatus = (value.error as any).statusCode;
+				}
+				break;
 			}
+			prefetchedParts.push(value);
+			if (!META_PARTS.has(value.type)) break;
 		}
+		connectTimeout.clear();
 	} catch (err) {
 		connectTimeout.clear();
 		throw connectTimeout.classifyError(err, clientSignal);
 	}
 
 	if (prefetchError) {
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: prefetchError.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
-		throw new Error(`Upstream stream error: ${prefetchError}`);
+		// Failure usage is recorded once by the failover loop's catch (single choke point).
+		const err = new Error(`Upstream stream error: ${prefetchError}`) as Error & { statusCode?: number };
+		if (prefetchErrorStatus !== undefined) err.statusCode = prefetchErrorStatus;
+		throw err;
 	}
 
-	// Wrap iterator to prepend the already-consumed first part seamlessly
+	// Wrap iterator to replay all buffered prefetched parts seamlessly
 	const parts: AsyncIterable<any> = {
 		[Symbol.asyncIterator]() {
-			let prefetched = firstPart === null;
+			let idx = 0;
 			return {
 				async next() {
-					if (!prefetched) {
-						prefetched = true;
-						return { value: firstPart!, done: false };
+					if (idx < prefetchedParts.length) {
+						return { value: prefetchedParts[idx++], done: false };
 					}
 					return streamIterator.next();
-				}
+				},
 			};
-		}
+		},
 	};
 
 	const encoder = new TextEncoder();
@@ -942,6 +952,7 @@ async function handleGeminiStream(
 				);
 			}
 		} catch (err) {
+			streamError = true;
 			const errMsg = err instanceof Error
 				? err.message
 				: typeof err === 'string'
@@ -1218,17 +1229,19 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 				const useDirect =
 					type === 'openai' || ((type === 'google_ai_studio' || type === 'vertex_ai') && !googleWithTools);
 
-				let normModelId = modelId;
-				let directProvider: ProviderMatch = candidate;
+				const targetModel = candidate.matchedModel || modelId;
+				let normModelId = targetModel;
+				let directProvider: ProviderMatch = { ...candidate, matchedModel: targetModel };
 				let skipVersioning = false;
 
 				if (type === 'google_ai_studio') {
-					const cleanedModel = modelId.replace(/^(google\/|models\/)+/, '');
+					const cleanedModel = targetModel.replace(/^(google\/|models\/)+/, '');
 					normModelId = cleanedModel;
 					if (useDirect) {
 						skipVersioning = true;
 						directProvider = {
 							...candidate,
+							matchedModel: cleanedModel,
 							provider: { ...candidate.provider, config: { ...candidate.provider.config, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' } },
 						};
 					} else {
@@ -1237,15 +1250,15 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 				} else if (type === 'vertex_ai') {
 					const cfg = candidate.provider.config;
 					const loc = cfg.location || 'global';
-					const cleanedModel = modelId.replace(/^(google\/|models\/)+/, '');
+					const cleanedModel = targetModel.replace(/^(google\/|models\/)+/, '');
 					if (useDirect) {
 						skipVersioning = true;
-						normModelId = modelId.startsWith('google/') ? modelId : 'google/' + modelId;
+						normModelId = targetModel.startsWith('google/') ? targetModel : 'google/' + cleanedModel;
 						const vConfig: Record<string, string> = { ...cfg, baseUrl: `https://aiplatform.googleapis.com/v1/projects/${cfg.projectId}/locations/${loc}/endpoints/openapi` };
 						if (!isVertexApiKeyMode(cfg)) {
 							vConfig.apiKey = await getVertexAccessToken(cfg);
 						}
-						directProvider = { ...candidate, provider: { ...candidate.provider, config: vConfig } };
+						directProvider = { ...candidate, matchedModel: cleanedModel, provider: { ...candidate.provider, config: vConfig } };
 					} else {
 						// AI SDK path (native Vertex API) — drop aliases, keep original config.
 						directProvider = { ...candidate, matchedModel: cleanedModel, provider: candidate.provider };
@@ -1306,6 +1319,19 @@ v1betaChatRoutes.post('/models/:modelAndAction{.+}', async (c: Context<{ Binding
 						? err
 						: JSON.stringify(err);
 				const errStatus = typeof (err as any)?.statusCode === 'number' ? (err as any).statusCode : undefined;
+				if (errStatus !== undefined && FATAL_4XX.has(errStatus)) {
+					if (execCtx) {
+						execCtx.waitUntil(recordUsage(c.env, candidate.provider.id, modelId, ip,
+							{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, isStream,
+							{ errorType: 'upstream_error', errorMessage: errMsg.slice(0, 300) },
+							0, 0, clientKeyName));
+					}
+					fatalResponse = new Response(toJsonErrorBody(errMsg, `Upstream ${errStatus}`, 'google', errStatus), {
+						status: errStatus,
+						headers: buildErrorHeaders({ 'Content-Type': 'application/json', 'x-request-id': requestId }, errStatus),
+					});
+					break;
+				}
 				lastError = `Provider ${candidate.provider.id}: ${errMsg}`;
 				lastErrorStatus = timedOut ? 504 : (errStatus ?? 503);
 				lastErrorWasTimeout = timedOut;

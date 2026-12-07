@@ -21,12 +21,7 @@
 
 <div
   class="flex items-start gap-2.5 text-[13px] rounded-[10px] px-4 py-3 border-l-2 {extraClass}"
-  style={{
-    backgroundColor: s.bg,
-    border: '1px solid ' + s.border,
-    borderLeft: '2px solid ' + s.color,
-    color: s.color
-  }}
+  style="background-color:{s.bg};border:1px solid {s.border};border-left:2px solid {s.color};color:{s.color}"
   role="alert"
 >
   <svg class="shrink-0" style="width:16px;height:16px;margin-top:1px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

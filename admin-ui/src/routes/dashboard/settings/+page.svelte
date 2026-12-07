@@ -94,7 +94,9 @@
 			databaseHost = s.databaseHost || '';
 			deploymentModel = s.deploymentModel || '';
 			nodeVersion = s.nodeVersion || '';
-		}).catch(() => {}).finally(() => {
+		}).catch((err: any) => {
+			toasts.show(err?.message || '加载设置失败', 'error');
+		}).finally(() => {
 			settingsLoading = false;
 		});
 		loadColumnPrefs();
@@ -116,8 +118,14 @@
 
 	// ---- Circuit breaker save ----
 	async function saveCircuitBreaker() {
-		if (cbThreshold < 1) cbThreshold = 1;
-		if (cbCooldown < 5) cbCooldown = 5;
+		const thresholdNum = Number(cbThreshold);
+		const cooldownNum = Number(cbCooldown);
+		if (cbThreshold == null || !Number.isFinite(thresholdNum) || cbCooldown == null || !Number.isFinite(cooldownNum)) {
+			toasts.show('请输入有效的熔断器数值', 'error');
+			return;
+		}
+		cbThreshold = Math.min(50, Math.max(1, Math.floor(thresholdNum)));
+		cbCooldown = Math.min(600, Math.max(5, Math.floor(cooldownNum)));
 		cbSaving = true;
 		try {
 			await updateSettings({ circuitBreakerThreshold: cbThreshold, circuitBreakerCooldownSeconds: cbCooldown });
@@ -131,11 +139,16 @@
 
 	// ---- Call log retention save ----
 	async function saveRetentionLimit() {
-		if (logRetention < 100) logRetention = 100;
-		if (logRetention > 1000000) logRetention = 1000000;
+		const raw = logRetention as unknown;
+		const parsed = raw === '' || raw == null ? NaN : Number(raw);
+		if (!Number.isFinite(parsed)) {
+			toasts.show('请输入有效的保留条数（100 ~ 1,000,000）', 'error');
+			return;
+		}
+		logRetention = Math.min(1000000, Math.max(100, Math.floor(parsed)));
 		retentionSaving = true;
 		try {
-			await updateSettings({ logRetentionLimit: Math.floor(logRetention) });
+			await updateSettings({ logRetentionLimit: logRetention });
 			toasts.show('调用记录保留上限已保存');
 		} catch (err: any) {
 			toasts.show(err.message || '保存失败', 'error');

@@ -43,6 +43,10 @@ export async function getRouteStats(periodHours = 24, signal?: AbortSignal): Pro
 	} catch {
 		// keep empty payload for a useful HTTP error below
 	}
+	if (response.status === 401 && typeof window !== 'undefined') {
+		try { localStorage.removeItem('admin_token'); } catch { /* ignore */ }
+		window.dispatchEvent(new CustomEvent('vega:unauthorized'));
+	}
 	if (!response.ok) {
 		throw new Error(data.error || `获取路由统计失败（HTTP ${response.status}）`);
 	}

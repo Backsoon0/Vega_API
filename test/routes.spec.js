@@ -29,7 +29,7 @@ import {
 	findProviderForModel,
 } from "../src/router";
 import { recordFailure, getCircuitState } from "../src/circuit-breaker";
-import { sha256 } from "../src/crypto";
+import { hashAdminPassword, issueAdminToken } from "../src/crypto";
 import { setFailoverEnabled } from "../src/config";
 
 // ---- Helpers ----
@@ -282,8 +282,9 @@ describe("GET /admin/routes (HTTP)", () => {
 
 	it("returns topology JSON for an authenticated admin", async () => {
 		await insertProvider("prov-a", { models: ["gpt-4"], weight: 10 });
-		const token = await sha256("adminpass-route-test");
-		await env.DB.prepare("INSERT INTO config (key, value) VALUES ('admin_password', ?)").bind(token).run();
+		const stored = await hashAdminPassword("adminpass-route-test");
+		await env.DB.prepare("INSERT INTO config (key, value) VALUES ('admin_password', ?)").bind(stored).run();
+		const token = await issueAdminToken(env, stored);
 
 		const req = new Request("http://example.com/admin/routes", {
 			headers: { Authorization: `Bearer ${token}` },
@@ -307,8 +308,9 @@ describe("GET /admin/routes (HTTP)", () => {
 			models: ["gpt-4"],
 			config: { apiKey: "sk-super-secret-value-xyz", privateKey: "pk-super-secret-value-xyz", baseUrl: "https://example.com" },
 		});
-		const token = await sha256("adminpass-route-test-2");
-		await env.DB.prepare("INSERT INTO config (key, value) VALUES ('admin_password', ?)").bind(token).run();
+		const stored = await hashAdminPassword("adminpass-route-test-2");
+		await env.DB.prepare("INSERT INTO config (key, value) VALUES ('admin_password', ?)").bind(stored).run();
+		const token = await issueAdminToken(env, stored);
 
 		const req = new Request("http://example.com/admin/routes", {
 			headers: { Authorization: `Bearer ${token}` },

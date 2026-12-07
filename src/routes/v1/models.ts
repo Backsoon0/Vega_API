@@ -16,8 +16,8 @@ v1ModelRoutes.get('/models', async (c: Context<{ Bindings: Env }>) => {
 	return c.json({ object: 'list', data: cleanModels });
 });
 
-// GET /v1/models/:modelId — Get single model by ID
-v1ModelRoutes.get('/models/:modelId', async (c: Context<{ Bindings: Env }>) => {
+// GET /v1/models/:modelId — Get single model by ID (supports slash-containing IDs)
+v1ModelRoutes.get('/models/:modelId{.+}', async (c: Context<{ Bindings: Env }>) => {
 	const rawParam = c.req.param('modelId');
 	if (!rawParam) {
 		return c.json(
@@ -25,7 +25,12 @@ v1ModelRoutes.get('/models/:modelId', async (c: Context<{ Bindings: Env }>) => {
 			400,
 		);
 	}
-	const modelId = decodeURIComponent(rawParam);
+	let modelId: string;
+	try {
+		modelId = decodeURIComponent(rawParam);
+	} catch {
+		modelId = rawParam;
+	}
 	const models = await getPublicModels(c.env);
 	const found = models.find((m) => m.id === modelId);
 	if (!found) {

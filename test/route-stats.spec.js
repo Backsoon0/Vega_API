@@ -1,7 +1,7 @@
 import { env, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import worker from "../src";
-import { sha256 } from "../src/crypto";
+import { hashAdminPassword, issueAdminToken } from "../src/crypto";
 import { invalidateCaches } from "../src/router";
 
 async function setup() {
@@ -17,9 +17,9 @@ async function provider(id, name = id, enabled = 1) {
 }
 
 async function auth() {
-	const token = await sha256("route-stats-test-password");
-	await env.DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('admin_password', ?)").bind(token).run();
-	return token;
+	const stored = await hashAdminPassword("route-stats-test-password");
+	await env.DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('admin_password', ?)").bind(stored).run();
+	return issueAdminToken(env, stored);
 }
 
 beforeEach(async () => {

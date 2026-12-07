@@ -71,6 +71,10 @@
 
   async function saveEdit() {
     if (editingId == null) return;
+    if (!editAlias.trim() || !editTarget.trim()) {
+      toasts.show('别名与目标模型都不能为空', 'error');
+      return;
+    }
     saving = true;
     try {
       // Preserve the rule's enabled state — editing must not silently re-enable a disabled rule.

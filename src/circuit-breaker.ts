@@ -56,8 +56,12 @@ export interface CircuitBreakerConfig {
 
 /** Update in-memory config immediately. Admin panel calls this after persisting to D1. */
 export function updateConfig(cfg: Partial<CircuitBreakerConfig>) {
-	if (cfg.threshold !== undefined) threshold = Math.max(1, cfg.threshold);
-	if (cfg.cooldownMs !== undefined) cooldownMs = Math.max(5_000, cfg.cooldownMs);
+	if (typeof cfg.threshold === 'number' && Number.isFinite(cfg.threshold)) {
+		threshold = Math.max(1, Math.floor(cfg.threshold));
+	}
+	if (typeof cfg.cooldownMs === 'number' && Number.isFinite(cfg.cooldownMs)) {
+		cooldownMs = Math.max(5_000, Math.floor(cfg.cooldownMs));
+	}
 	configLoaded = true; // mark as loaded so ensureConfigLoaded is a no-op
 }
 
@@ -116,9 +120,14 @@ export type CircuitStateName = 'closed' | 'open' | 'half-open';
 
 /**
  * Read-only snapshot of a single provider's circuit state (for admin UI).
- * Absent entry ⇒ closed (no failures recorded / last call succeeded).
+ * Absent entry ⇒ closed. An open circuit whose cooldown has already elapsed
+ * reports 'half-open' so dashboards don't stay stuck on 'open' during idle periods.
  */
 export function getCircuitState(providerId: string): CircuitStateName {
 	const circuit = circuits.get(providerId);
-	return circuit?.state ?? 'closed';
+	if (!circuit) return 'closed';
+	if (circuit.state === 'open' && Date.now() - circuit.openedAt >= cooldownMs) {
+		return 'half-open';
+	}
+	return circuit.state;
 }

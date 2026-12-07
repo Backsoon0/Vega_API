@@ -9,9 +9,10 @@
     onedit: (id: string) => void;
     ontoggle: (id: string) => void;
     ondelete: (id: string) => void;
+    onupdated?: () => void;
   }
 
-  let { provider, onedit, ontoggle, ondelete }: Props = $props();
+  let { provider, onedit, ontoggle, ondelete, onupdated }: Props = $props();
 
   const typeLabels: Record<string, string> = {
     vertex_ai: "Vertex AI",
@@ -72,9 +73,9 @@
         enabled: provider.enabled, config: provider.config, models: provider.models,
         weight: provider.weight, hiddenModels: Array.from(hidden),
       });
-      provider.hiddenModels = Array.from(hidden);
       toasts.show('隐藏设置已保存');
       hiddenOpen = false;
+      onupdated?.();
     } catch (err: any) {
       toasts.show(err.message, 'error');
     } finally {

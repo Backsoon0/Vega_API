@@ -26,7 +26,8 @@ export interface RuntimeStatus {
 /** Read a Node `process.env` variable safely across Node and workerd. */
 function readProcessEnv(name: string): string | undefined {
 	try {
-		return typeof process !== 'undefined' ? (process.env as Record<string, string | undefined>)?.[name] : undefined;
+		const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+		return proc?.env?.[name];
 	} catch {
 		return undefined;
 	}
@@ -103,7 +104,8 @@ export function getRuntimeStatus(env: Env): RuntimeStatus {
 
 function tryNodeVersion(): string | undefined {
 	try {
-		return typeof process !== 'undefined' ? (process.version as string) : undefined;
+		const proc = (globalThis as { process?: { version?: string } }).process;
+		return typeof proc?.version === 'string' ? proc.version : undefined;
 	} catch {
 		return undefined;
 	}

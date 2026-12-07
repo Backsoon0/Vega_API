@@ -11,6 +11,7 @@ import type { Env } from '../src/types.js';
 import { app, prepareRuntime } from '../src/app.js';
 import { NeonDBClient } from '../api/neon.js';
 import {
+	PayloadTooLargeError,
 	executionCtxShim,
 	resolveDatabaseUrl,
 	toWebRequest,
@@ -164,18 +165,22 @@ export function startServer(): http.Server {
 	const server = http.createServer(async (req, res) => {
 		try {
 			await prepareRuntime(runtimeEnv);
-			const request = await toWebRequest(req);
+			const request = await toWebRequest(req, res);
 			const response = await app.fetch(request, runtimeEnv, executionCtxShim as never);
 			await writeResponseToNode(res, response);
 		} catch (err) {
+			const status = err instanceof PayloadTooLargeError ? 413 : 500;
 			console.error('Cloud Run handler error:', err);
-			const message = (err as Error)?.message || String(err);
-			const body = JSON.stringify({ error: { message: `Server error: ${message}` } });
 			if (!res.headersSent) {
-				res.statusCode = 500;
+				const message = status === 413 ? (err as Error).message : 'Internal server error';
+				const body = JSON.stringify({ error: { message, type: status === 413 ? 'invalid_request_error' : 'server_error' } });
+				res.statusCode = status;
 				res.setHeader('content-type', 'application/json');
+				if (!res.writableEnded) res.end(body);
+			} else if (!res.writableEnded) {
+				// Headers already sent (e.g. mid-SSE stream): never inject raw JSON into stream
+				res.end();
 			}
-			if (!res.writableEnded) res.end(body);
 		}
 	});
 

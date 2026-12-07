@@ -73,12 +73,12 @@
     const t = templates.find((x) => x.id === tid);
     if (!t) return;
     type = t.type;
-    if (!name.trim() || editing) name = t.label;
-    if (!provId.trim()) provId = t.id;
-    if (t.weight != null) weight = t.weight;
-    // Prefill openai baseUrl; clear secret fields so the user enters their own.
-    oBaseUrl = t.config.baseUrl || oBaseUrl;
-    if (t.type === "openai") oBaseUrl = t.config.baseUrl || oBaseUrl;
+    name = t.label;
+    provId = t.id;
+    weight = t.weight ?? 1;
+    // Prefill openai baseUrl (or clear when switching to a non-custom template);
+    // always clear secret fields so the user enters their own.
+    oBaseUrl = t.type === "openai" ? (t.config.baseUrl || "") : "";
     fApiKey = "";
     vApiKey = "";
     vPrivateKey = "";
@@ -126,6 +126,7 @@
     vApiKey = "";
     fApiKey = "";
     oBaseUrl = "";
+    selectedTemplate = "";
     error = "";
     importStatus = "";
     importOk = false;
@@ -147,9 +148,7 @@
     } else if (type === "google_ai_studio" || type === "anthropic") {
       return { apiKey: fApiKey.trim() };
     } else {
-      const cfg: Record<string, string> = { apiKey: fApiKey.trim() };
-      if (oBaseUrl.trim()) cfg.baseUrl = oBaseUrl.trim();
-      return cfg;
+      return { apiKey: fApiKey.trim(), baseUrl: oBaseUrl.trim() };
     }
   }
 
@@ -170,7 +169,8 @@
       enabled,
       weight,
       config,
-      models: [],
+      models: editing ? (editing.models || []) : [],
+      ...(editing?.hiddenModels ? { hiddenModels: editing.hiddenModels } : {}),
     };
 
     loading = true;
@@ -253,7 +253,7 @@
         {@const isSelected = type === opt.value}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <label
-          style="cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:12px;border:1px solid {isSelected ? 'rgba(59,130,246,.4)' : 'var(--b-def)'};background:{isSelected ? 'var(--cta-soft)' : 'var(--input)'};color:{isSelected ? 'var(--fg)' : 'var(--muted)'};transition:all 150ms;{editing ? (isSelected ? 'cursor:default;border-color:rgba(255,255,255,.12);background:var(--surface);color:var(--fg)' : 'opacity:.3;cursor:not-allowed') : (isSelected ? 'cursor:pointer' : 'hover:cursor:pointer')}"
+          style="cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:12px;border:1px solid {isSelected ? 'rgba(59,130,246,.4)' : 'var(--b-def)'};background:{isSelected ? 'var(--cta-soft)' : 'var(--input)'};color:{isSelected ? 'var(--fg)' : 'var(--muted)'};transition:all 150ms;{editing ? (isSelected ? 'cursor:default;border-color:rgba(255,255,255,.12);background:var(--surface);color:var(--fg)' : 'opacity:.3;cursor:not-allowed') : ''}"
         >
           <input type="radio" bind:group={type} value={opt.value} disabled={!!editing} class="sr-only" />
           <opt.icon class="w-4 h-4 shrink-0" />
