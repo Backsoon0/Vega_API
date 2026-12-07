@@ -56,9 +56,9 @@ let providersPromise: Promise<Provider[]> | null = null;
 let modelsPromise: Promise<Model[]> | null = null;
 
 // ---- Provider loading ----
-export async function loadProviders(env: Env): Promise<Provider[]> {
+export async function loadProviders(env: Env, knownVersion?: number): Promise<Provider[]> {
 	const now = Date.now();
-	const version = await getConfigVersion(env);
+	const version = knownVersion ?? await getConfigVersion(env);
 	if (
 		cachedProviders &&
 		cachedProvidersVersion === version &&
@@ -93,9 +93,9 @@ export function mapOwner(type: string): string {
 	return map[type] || type;
 }
 
-export async function getAggregatedModels(env: Env): Promise<Model[]> {
+export async function getAggregatedModels(env: Env, knownVersion?: number): Promise<Model[]> {
 	const now = Date.now();
-	const version = await getConfigVersion(env);
+	const version = knownVersion ?? await getConfigVersion(env);
 	if (
 		cachedModels &&
 		cachedModelsVersion === version &&
@@ -107,7 +107,7 @@ export async function getAggregatedModels(env: Env): Promise<Model[]> {
 	// Dedup: reuse in-flight promise
 	if (!modelsPromise) {
 		modelsPromise = (async () => {
-			const providers = await loadProviders(env);
+			const providers = await loadProviders(env, version);
 			const seen = new Set<string>();
 			const models: Model[] = [];
 			const providedBy = new Map<string, string[]>();
@@ -193,10 +193,12 @@ export async function getAggregatedModels(env: Env): Promise<Model[]> {
  * admin route topology (getRouteTopology uses the full aggregated list).
  */
 export async function getPublicModels(env: Env): Promise<Model[]> {
+	// Fetch config_version once and share across all 3 cache lookups in this request
+	const version = await getConfigVersion(env);
 	const [models, providers, modelProviders] = await Promise.all([
-		getAggregatedModels(env),
-		loadProviders(env),
-		getModelProviders(env),
+		getAggregatedModels(env, version),
+		loadProviders(env, version),
+		getModelProviders(env, version),
 	]);
 
 	const enabledProviders = providers.filter((p) => p.enabled);
@@ -226,9 +228,9 @@ export interface ProviderMatch {
 }
 
 /** Returns the model→provider IDs map, lazily populated by getAggregatedModels(). */
-export async function getModelProviders(env: Env): Promise<Map<string, string[]>> {
+export async function getModelProviders(env: Env, knownVersion?: number): Promise<Map<string, string[]>> {
 	// Warm the model cache if not already populated
-	await getAggregatedModels(env);
+	await getAggregatedModels(env, knownVersion);
 	return cachedModelProviders || new Map();
 }
 
@@ -248,7 +250,9 @@ export async function findProviderForModel(
 		console.error(`Alias resolution error for "${modelId}":`, (err as Error).message);
 	}
 
-	const providers = await loadProviders(env);
+	// Fetch config_version ONCE per request and share between loadProviders and getModelProviders
+	const version = await getConfigVersion(env);
+	const providers = await loadProviders(env, version);
 	const enabled = providers
 		.filter((p) => p.enabled && (!lockedProviderId || p.id === lockedProviderId))
 		.sort((a, b) => (b.weight || 1) - (a.weight || 1));
@@ -265,7 +269,7 @@ export async function findProviderForModel(
 	}
 
 	// 1. Use model→provider map to find providers that actually list this model
-	const modelProviders = await getModelProviders(env);
+	const modelProviders = await getModelProviders(env, version);
 	const supportedIds = modelProviders.get(resolvedModel) || [];
 	for (const pid of supportedIds) {
 		const provider = enabled.find((p) => p.id === pid);
@@ -486,16 +490,19 @@ export function buildModelTopology(
  * Covers EVERY model the platform can currently serve (aggregated model list).
  */
 export async function getRouteTopology(env: Env): Promise<RouteTopologyData> {
-	const providers = await loadProviders(env);
+	const version = await getConfigVersion(env);
+	const [providers, aggregated, modelProviders, failoverEnabled] = await Promise.all([
+		loadProviders(env, version),
+		getAggregatedModels(env, version),
+		getModelProviders(env, version),
+		getFailoverEnabled(env),
+	]);
 	const enabled = providers
 		.filter((p) => p.enabled)
 		.sort((a, b) => (b.weight || 1) - (a.weight || 1));
 	const disabled = providers
 		.filter((p) => !p.enabled)
 		.sort((a, b) => (b.weight || 1) - (a.weight || 1));
-	const aggregated = await getAggregatedModels(env);
-	const modelProviders = await getModelProviders(env);
-	const failoverEnabled = await getFailoverEnabled(env);
 
 	const models: RouteTopologyModel[] = [];
 	for (const model of aggregated) {

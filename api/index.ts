@@ -178,7 +178,7 @@ async function toWebRequest(req: any, res?: any): Promise<Request> {
 	return new Request(url, init as RequestInit);
 }
 
-/** Write a web `Response` to a Node `ServerResponse` (streaming-safe). */
+/** Write a web `Response` to a Node `ServerResponse` (streaming-safe with backpressure). */
 async function writeResponseToNode(res: any, response: Response): Promise<void> {
 	res.statusCode = response.status;
 	for (const [k, v] of response.headers) res.setHeader(k, v);
@@ -191,16 +191,37 @@ async function writeResponseToNode(res: any, response: Response): Promise<void> 
 		if (typeof res.on === 'function') res.on('close', onClose);
 		try {
 			for (;;) {
+				if (res.writableEnded || res.destroyed) {
+					await reader.cancel().catch(() => undefined);
+					break;
+				}
 				const { done, value } = await reader.read();
 				if (done) break;
-				res.write(value);
+				if (res.writableEnded || res.destroyed) {
+					await reader.cancel().catch(() => undefined);
+					break;
+				}
+				const canContinue = res.write(value);
+				if (canContinue === false && typeof res.once === 'function') {
+					await new Promise<void>((resolve) => {
+						const doneWaiting = () => {
+							res.off?.('drain', doneWaiting);
+							res.off?.('close', doneWaiting);
+							res.off?.('error', doneWaiting);
+							resolve();
+						};
+						res.once('drain', doneWaiting);
+						res.once('close', doneWaiting);
+						res.once('error', doneWaiting);
+					});
+				}
 			}
 		} finally {
 			if (typeof res.off === 'function') res.off('close', onClose);
 			else if (typeof res.removeListener === 'function') res.removeListener('close', onClose);
 		}
 	}
-	res.end();
+	if (!res.writableEnded) res.end();
 }
 
 /**

@@ -14,31 +14,36 @@ interface CircuitState {
 	failures: number;
 	openedAt: number;
 	state: 'closed' | 'open' | 'half-open';
+	probeInFlight?: boolean;
+	probeStartedAt?: number;
 }
 
 const circuits = new Map<string, CircuitState>();
 
 const DEFAULT_THRESHOLD = 5;
 const DEFAULT_COOLDOWN_MS = 30_000;
+const CONFIG_REFRESH_TTL_MS = 60_000;
 
 let threshold = DEFAULT_THRESHOLD;
 let cooldownMs = DEFAULT_COOLDOWN_MS;
-let configLoaded = false;
+let configLoadedAt = 0;
 let configLoadPromise: Promise<void> | null = null;
 
-// ---- Lazy config init (D1 → memory, once per isolate) ----
+// ---- Lazy config init (D1 → memory, refreshed periodically) ----
 
 async function loadConfigFromD1(env: Env): Promise<void> {
-	const thresholdRaw = await getD1Config(env, 'circuit_breaker_threshold');
-	const cooldownRaw = await getD1Config(env, 'circuit_breaker_cooldown_seconds');
+	const [thresholdRaw, cooldownRaw] = await Promise.all([
+		getD1Config(env, 'circuit_breaker_threshold'),
+		getD1Config(env, 'circuit_breaker_cooldown_seconds'),
+	]);
 	if (thresholdRaw) threshold = Math.max(1, parseInt(thresholdRaw, 10) || DEFAULT_THRESHOLD);
 	if (cooldownRaw) cooldownMs = Math.max(5_000, (parseInt(cooldownRaw, 10) || 30) * 1000);
-	configLoaded = true;
+	configLoadedAt = Date.now();
 }
 
-/** Ensure config is loaded from D1. Called lazily on first use. Safe to call multiple times. */
+/** Ensure config is loaded from D1 and periodically refreshed across isolates. */
 export async function ensureConfigLoaded(env: Env): Promise<void> {
-	if (configLoaded) return;
+	if (configLoadedAt > 0 && Date.now() - configLoadedAt < CONFIG_REFRESH_TTL_MS) return;
 	if (!configLoadPromise) {
 		configLoadPromise = loadConfigFromD1(env).finally(() => {
 			configLoadPromise = null;
@@ -62,7 +67,7 @@ export function updateConfig(cfg: Partial<CircuitBreakerConfig>) {
 	if (typeof cfg.cooldownMs === 'number' && Number.isFinite(cfg.cooldownMs)) {
 		cooldownMs = Math.max(5_000, Math.floor(cfg.cooldownMs));
 	}
-	configLoaded = true; // mark as loaded so ensureConfigLoaded is a no-op
+	configLoadedAt = Date.now(); // mark as fresh so ensureConfigLoaded skips immediate reload
 }
 
 export function getCircuitConfig(): CircuitBreakerConfig {
@@ -71,7 +76,11 @@ export function getCircuitConfig(): CircuitBreakerConfig {
 
 // ---- Operations (pure in-memory, zero D1 overhead) ----
 
-/** Check if a provider is allowed to receive requests. */
+/**
+ * Check if a provider is allowed to receive requests.
+ * Enforces a single-probe gate in `half-open` state so cooldown expiry does not
+ * unleash a thundering herd against a recovering upstream.
+ */
 export function isProviderAllowed(providerId: string): boolean {
 	const circuit = circuits.get(providerId);
 	if (!circuit) return true;
@@ -81,9 +90,22 @@ export function isProviderAllowed(providerId: string): boolean {
 	if (circuit.state === 'open') {
 		if (now - circuit.openedAt >= cooldownMs) {
 			circuit.state = 'half-open';
+			circuit.probeInFlight = true;
+			circuit.probeStartedAt = now;
 			return true;
 		}
 		return false;
+	}
+
+	if (circuit.state === 'half-open') {
+		// Allow only one probe in flight at a time (with a cooldownMs safety timeout
+		// in case a probe somehow never reported success/failure).
+		if (circuit.probeInFlight && now - (circuit.probeStartedAt || 0) < cooldownMs) {
+			return false;
+		}
+		circuit.probeInFlight = true;
+		circuit.probeStartedAt = now;
+		return true;
 	}
 
 	return true;
@@ -94,7 +116,7 @@ export function recordSuccess(providerId: string) {
 	circuits.delete(providerId);
 }
 
-/** Record a failed request. Opens circuit if threshold reached. */
+/** Record a failed request. Opens circuit if threshold reached (or immediately on half-open probe failure). */
 export function recordFailure(providerId: string) {
 	let circuit = circuits.get(providerId);
 	if (!circuit) {
@@ -103,8 +125,9 @@ export function recordFailure(providerId: string) {
 	}
 
 	circuit.failures++;
+	circuit.probeInFlight = false;
 
-	if (circuit.failures >= threshold) {
+	if (circuit.state === 'half-open' || circuit.failures >= threshold) {
 		circuit.state = 'open';
 		circuit.openedAt = Date.now();
 		console.warn(`Circuit breaker OPEN for provider ${providerId} after ${circuit.failures} failures (threshold: ${threshold})`);

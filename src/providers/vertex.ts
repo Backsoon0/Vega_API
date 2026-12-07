@@ -30,9 +30,12 @@ export async function fetchModelList(
     let pageToken = '';
     for (let i = 0; i < 3; i++) {
       if (pageToken) url.searchParams.set('pageToken', pageToken);
-      const resp = await fetch(url, { headers });
+      const resp = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        break;
+      }
       const data = await resp.json() as Record<string, unknown>;
-      if (!resp.ok) break;
       const items = Array.isArray(data.publisherModels)
         ? data.publisherModels as Array<{ name: string }>
         : [];

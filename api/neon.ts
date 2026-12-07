@@ -44,7 +44,8 @@ function toPgPlaceholders(sql: string): string {
 
 /** Rewrite `INSERT OR REPLACE INTO t (cols) VALUES (vals)` → Postgres upsert. */
 function rewriteInsertOrReplace(sql: string): string {
-	const m = sql.match(/^INSERT OR REPLACE INTO ([a-zA-Z_][a-zA-Z0-9_]*) \((.*?)\)\s+VALUES \((.*)\)$/is);
+	const trimmed = sql.trim().replace(/;+\s*$/, '');
+	const m = trimmed.match(/^INSERT OR REPLACE INTO ([a-zA-Z_][a-zA-Z0-9_]*) \((.*?)\)\s+VALUES \((.*)\)$/is);
 	if (!m) return sql;
 	const table = m[1];
 	const cols = m[2].split(',').map((s) => s.trim()).filter(Boolean);
@@ -103,6 +104,15 @@ class NeonPrepared implements DBPrepared {
 		this.sql = sql;
 	}
 
+	/** Internal accessors used by NeonDBClient.batch() to build a single HTTP transaction. */
+	getSql(): string {
+		return this.sql;
+	}
+
+	getParams(): unknown[] {
+		return this.params;
+	}
+
 	bind(...values: unknown[]): DBPrepared {
 		this.params = values;
 		return this;
@@ -147,11 +157,29 @@ export class NeonDBClient implements DBClient {
 	}
 
 	/**
-	 * Batch interface alignment with D1. Executed sequentially (not an implicit
-	 * transaction like D1's batch) — identical to the previous one-by-one run()
-	 * behavior, just funneled through a single call site.
+	 * Atomic single-HTTP-roundtrip batch execution via Neon's HTTP transaction API
+	 * (reduces e.g. 4 sequential RTTs in recordUsage down to 1 RTT).
 	 */
 	async batch(stmts: DBPrepared[]): Promise<DBResult<Record<string, unknown>>[]> {
+		if (stmts.length === 0) return [];
+		if (stmts.length === 1) return [await stmts[0].run()];
+
+		const allNeon = stmts.every((s): s is NeonPrepared => s instanceof NeonPrepared);
+		if (allNeon && typeof this.client.transaction === 'function') {
+			const neonStmts = stmts as NeonPrepared[];
+			const rawResults = await this.client.transaction((txn) =>
+				neonStmts.map((s) => txn.query(s.getSql(), s.getParams())),
+			);
+			return rawResults.map((res) => {
+				const rows = normalizeRows(res);
+				return {
+					results: rows as Record<string, unknown>[],
+					success: true,
+					meta: { changes: rowCountOf(res, rows), last_row_id: 0 },
+				};
+			});
+		}
+
 		const results: DBResult<Record<string, unknown>>[] = [];
 		for (const stmt of stmts) {
 			results.push(await stmt.run());

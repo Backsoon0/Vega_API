@@ -34,8 +34,10 @@ const D1_SCHEMA_STATEMENTS = [
 	'CREATE TABLE IF NOT EXISTS call_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, ip TEXT NOT NULL, provider_id TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 1)',
 	'CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON call_logs(timestamp)',
 	'CREATE INDEX IF NOT EXISTS idx_logs_provider ON call_logs(provider_id)',
+	'CREATE INDEX IF NOT EXISTS idx_logs_provider_ts ON call_logs(provider_id, timestamp)',
 	'CREATE TABLE IF NOT EXISTS api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, encrypted_key TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT)',
 	'CREATE TABLE IF NOT EXISTS key_usage_daily (key_name TEXT NOT NULL, date TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, UNIQUE(key_name, date))',
+	'CREATE INDEX IF NOT EXISTS idx_key_usage_date ON key_usage_daily(date)',
 	'CREATE TABLE IF NOT EXISTS model_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL UNIQUE, target TEXT NOT NULL, provider_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, description TEXT NOT NULL DEFAULT \'\', created_at TEXT NOT NULL DEFAULT (datetime(\'now\')), updated_at TEXT NOT NULL DEFAULT (datetime(\'now\')))',
 ];
 
@@ -81,26 +83,44 @@ const NEON_SCHEMA_STATEMENTS = [
 	`CREATE TABLE IF NOT EXISTS call_logs (id SERIAL PRIMARY KEY, timestamp TEXT NOT NULL, ip TEXT NOT NULL, provider_id TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 1, request_id TEXT NOT NULL DEFAULT '', is_stream INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '{}', cache_read_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, api_key_name TEXT NOT NULL DEFAULT '')`,
 	'CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON call_logs(timestamp)',
 	'CREATE INDEX IF NOT EXISTS idx_logs_provider ON call_logs(provider_id)',
+	'CREATE INDEX IF NOT EXISTS idx_logs_provider_ts ON call_logs(provider_id, timestamp)',
 	'CREATE TABLE IF NOT EXISTS api_keys (id SERIAL PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, encrypted_key TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT, quota_calls INTEGER, quota_tokens INTEGER, quota_period TEXT NOT NULL DEFAULT \'day\')',
 	'CREATE TABLE IF NOT EXISTS key_usage_daily (key_name TEXT NOT NULL, date TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, UNIQUE(key_name, date))',
+	'CREATE INDEX IF NOT EXISTS idx_key_usage_date ON key_usage_daily(date)',
 	`CREATE TABLE IF NOT EXISTS model_aliases (id SERIAL PRIMARY KEY, alias TEXT NOT NULL UNIQUE, target TEXT NOT NULL, provider_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (now()), updated_at TEXT NOT NULL DEFAULT (now()))`,
 ];
 
+const CURRENT_SCHEMA_VERSION = '2026-04-p2-1';
+
 /**
  * Initialize the database schema for the active engine. Safe to call on every
- * cold start — creates missing tables/indexes and adds missing columns.
- *
- * D1 (SQLite): `CREATE ... IF NOT EXISTS` for tables/indexes + `PRAGMA
- * table_info()` existence check before each ALTER (SQLite has no
- * `ADD COLUMN IF NOT EXISTS`). Exactly the same "self-heal" semantics as Neon.
- * Neon (Postgres): `IF NOT EXISTS` everywhere, including `ADD COLUMN`.
+ * cold start — checks a `schema_version` sentinel in `config` first (1 SELECT
+ * fast path on already-migrated databases), and otherwise creates missing
+ * tables/indexes and adds missing columns.
  */
 export async function initSchema(env: Env): Promise<void> {
+	// Fast path: 1 SELECT when the database is already at CURRENT_SCHEMA_VERSION.
+	try {
+		const row = await env.DB
+			.prepare("SELECT value FROM config WHERE key = 'schema_version'")
+			.first<{ value: string }>();
+		if (row?.value === CURRENT_SCHEMA_VERSION) {
+			return;
+		}
+	} catch {
+		// Fresh DB without `config` table yet — fall through to full init.
+	}
+
 	if (detectDatabase(env) === 'neon') {
 		await initNeonSchema(env);
-		return;
+	} else {
+		await initD1Schema(env);
 	}
-	await initD1Schema(env);
+
+	await env.DB
+		.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('schema_version', ?)")
+		.bind(CURRENT_SCHEMA_VERSION)
+		.run();
 }
 
 // ---- D1 (SQLite) ----
@@ -109,20 +129,29 @@ async function initD1Schema(env: Env): Promise<void> {
 	for (const stmt of D1_SCHEMA_STATEMENTS) {
 		await env.DB.prepare(stmt).run();
 	}
+	// Group column migrations by table so `PRAGMA table_info` runs once per table.
+	const byTable = new Map<string, ColumnMigration[]>();
 	for (const mig of COLUMN_MIGRATIONS) {
-		if (await d1ColumnExists(env, mig.table, mig.column)) continue;
-		await env.DB.prepare(mig.d1).run();
+		const list = byTable.get(mig.table) || [];
+		list.push(mig);
+		byTable.set(mig.table, list);
+	}
+	for (const [table, migrations] of byTable) {
+		const cols = await d1TableColumns(env, table);
+		for (const mig of migrations) {
+			if (cols.has(mig.column)) continue;
+			await env.DB.prepare(mig.d1).run();
+		}
 	}
 }
 
-/** SQLite has no `ADD COLUMN IF NOT EXISTS` — check `PRAGMA table_info` instead. */
-async function d1ColumnExists(env: Env, table: string, column: string): Promise<boolean> {
+/** SQLite has no `ADD COLUMN IF NOT EXISTS` — read all column names once per table. */
+async function d1TableColumns(env: Env, table: string): Promise<Set<string>> {
 	try {
 		const res = await env.DB.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
-		return res.results.some((r) => r.name === column);
+		return new Set((res.results || []).map((r) => r.name));
 	} catch {
-		// Table missing (shouldn't happen — CREATE IF NOT EXISTS ran above).
-		return false;
+		return new Set();
 	}
 }
 

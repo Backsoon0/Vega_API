@@ -426,7 +426,8 @@ async function handleOpenAIDirectStream(
 	}
 
 	// Prefetch first SSE data line to detect immediate stream errors (rate limits, quota).
-	// If the first chunk is an error, we throw so the failover loop can try the next provider.
+	// Drains all complete lines buffered in each chunk so leading comments / blank lines
+	// never stall waiting for a second TCP packet.
 	const reader = upstreamResponse.body!.getReader();
 	const decoder = new TextDecoder();
 	let prefetchBuf = '';
@@ -434,30 +435,35 @@ async function handleOpenAIDirectStream(
 	let firstDataLine: string | null = null;
 
 	try {
-		while (true) {
+		prefetchLoop: while (true) {
 			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
-			if (done) break;
-			prefetchBuf += decoder.decode(value, { stream: true });
-
-			const nlIdx = prefetchBuf.indexOf('\n');
-			if (nlIdx < 0) continue;
-
-			const line = prefetchBuf.slice(0, nlIdx);
-			prefetchBuf = prefetchBuf.slice(nlIdx + 1);
-
-			if (line.length === 0 || !line.startsWith('data:')) continue;
-
-			firstDataLine = line;
-			const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-			if (json !== '[DONE]') {
-				try {
-					const parsed = JSON.parse(json);
-					if (parsed?.error) {
-						prefetchError = parsed.error.message || JSON.stringify(parsed.error);
-					}
-				} catch { /* not valid JSON */ }
+			if (done) {
+				prefetchBuf += decoder.decode();
+			} else {
+				prefetchBuf += decoder.decode(value, { stream: true });
 			}
-			break;
+
+			let pos = 0;
+			let nlIdx: number;
+			while ((nlIdx = prefetchBuf.indexOf('\n', pos)) >= 0) {
+				const line = prefetchBuf.slice(pos, nlIdx);
+				pos = nlIdx + 1;
+				if (line.length === 0 || !line.startsWith('data:')) continue;
+				firstDataLine = line;
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json !== '[DONE]') {
+					try {
+						const parsed = JSON.parse(json);
+						if (parsed?.error) {
+							prefetchError = parsed.error.message || JSON.stringify(parsed.error);
+						}
+					} catch { /* not valid JSON */ }
+				}
+				prefetchBuf = prefetchBuf.slice(pos);
+				break prefetchLoop;
+			}
+			if (pos > 0) prefetchBuf = prefetchBuf.slice(pos);
+			if (done) break;
 		}
 	} catch (err) {
 		// Failure is recorded once by the failover loop's catch (single choke point).
@@ -466,6 +472,7 @@ async function handleOpenAIDirectStream(
 	}
 
 	if (prefetchError) {
+		await reader.cancel().catch(() => {});
 		reader.releaseLock();
 		throw new Error(`Upstream stream error: ${prefetchError}`);
 	}
@@ -481,6 +488,9 @@ async function handleOpenAIDirectStream(
 	const CONTENT_KEY = '"content":';
 	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
+	let streamCancelled = false;
+	let activeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
 	const stream = new ReadableStream({
 		async start(controller) {
 			let streamError = false;
@@ -489,19 +499,28 @@ async function handleOpenAIDirectStream(
 			let lastCompletionTokens = 0;
 			let lastCacheRead = 0;
 			let lastCacheCreation = 0;
-			// Providers following the OpenAI include_usage convention (Aliyun MaaS/
-			// DashScope compatible-mode, OpenAI itself) send usage in a SEPARATE chunk
-			// AFTER the finish_reason chunk and before [DONE]. Emitting [DONE] right
-			// after finish_reason makes compliant clients discard that trailing usage
-			// chunk (they stop parsing at [DONE]) — so a finish chunk without usage is
-			// HELD until the usage chunk arrives or the stream ends.
 			let pendingFinishReason: string | null = null;
 			let doneSent = false;
+
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (streamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					streamCancelled = true;
+				}
+			};
+			const safeClose = () => {
+				if (streamCancelled) return;
+				try {
+					controller.close();
+				} catch { /* already closed/errored */ }
+			};
 			const flushTagParser = () => {
 				if (!tagParser) return;
 				const tail = tagParser.flush();
 				if (tail.reasoning) {
-					controller.enqueue(encoder.encode(
+					safeEnqueue(encoder.encode(
 						`data: ${JSON.stringify({
 							id: requestId, object: 'chat.completion.chunk', created, model: modelId,
 							choices: [{ index: 0, delta: { reasoning_content: tail.reasoning }, finish_reason: null }],
@@ -509,7 +528,7 @@ async function handleOpenAIDirectStream(
 					));
 				}
 				if (tail.content) {
-					controller.enqueue(encoder.encode(
+					safeEnqueue(encoder.encode(
 						`data: ${JSON.stringify({
 							id: requestId, object: 'chat.completion.chunk', created, model: modelId,
 							choices: [{ index: 0, delta: { content: tail.content }, finish_reason: null }],
@@ -520,7 +539,7 @@ async function handleOpenAIDirectStream(
 			const emitFinishChunk = (usage: unknown) => {
 				flushTagParser();
 				const u = usage && typeof usage === 'object' ? usage : undefined;
-				controller.enqueue(encoder.encode(
+				safeEnqueue(encoder.encode(
 					`data: ${JSON.stringify({
 						id: requestId, object: 'chat.completion.chunk', created, model: modelId,
 						choices: [{ index: 0, delta: {}, finish_reason: pendingFinishReason! }],
@@ -530,12 +549,191 @@ async function handleOpenAIDirectStream(
 				pendingFinishReason = null;
 			};
 
+			const emitNormalizedDelta = (parsed: any, delta: Record<string, any>): boolean => {
+				const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+				if (!norm.handled) return false;
+				delete delta.reasoning_content;
+				delete delta.reasoning;
+				delete delta.content;
+				if (delta.extra_content?.google?.thought !== undefined) {
+					delete delta.extra_content.google.thought;
+					if (Object.keys(delta.extra_content.google).length === 0) delete delta.extra_content.google;
+					if (Object.keys(delta.extra_content).length === 0) delete delta.extra_content;
+				}
+				if (norm.reasoning) {
+					// Shallow-clone without re-parsing JSON
+					const rChunk = {
+						...parsed,
+						choices: [
+							{
+								...parsed.choices[0],
+								finish_reason: null,
+								delta: {
+									...(delta.role ? { role: delta.role } : {}),
+									reasoning_content: norm.reasoning,
+								},
+							},
+						],
+					};
+					safeEnqueue(encoder.encode(`data: ${JSON.stringify(rChunk)}\n\n`));
+				}
+				const hasOtherDeltaFields = Object.keys(delta).some((k) => k !== 'role');
+				if (norm.content || hasOtherDeltaFields) {
+					if (norm.content) delta.content = norm.content;
+					const cChunk = {
+						...parsed,
+						choices: [{ ...parsed.choices[0], finish_reason: null, delta }],
+					};
+					safeEnqueue(encoder.encode(`data: ${JSON.stringify(cChunk)}\n\n`));
+				}
+				return true;
+			};
+
+			const processLine = (line: string) => {
+				if (streamCancelled) return;
+				if (!line.startsWith('data:')) {
+					safeEnqueue(encoder.encode(line + '\n'));
+					return;
+				}
+
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json === '[DONE]') {
+					flushTagParser();
+					if (pendingFinishReason !== null) emitFinishChunk(undefined);
+					safeEnqueue(encoder.encode('data: [DONE]\n\n'));
+					doneSent = true;
+					return;
+				}
+
+				// Line-feature scan, computed once per line and reused by every branch.
+				// Avoid parsing OpenAI's ubiquitous `"usage":null` chunks on the fast path.
+				const usageIdx = json.indexOf('"usage"');
+				const hasNonNullUsage =
+					usageIdx >= 0 &&
+					json.indexOf('"usage":null', usageIdx) !== usageIdx &&
+					!/^"usage"\s*:\s*null\b/.test(json.slice(usageIdx, usageIdx + 24));
+				const frKeyIdx = json.indexOf('"finish_reason"');
+				const hasFinishReason =
+					frKeyIdx >= 0 &&
+					json.indexOf('"finish_reason":null', frKeyIdx) !== frKeyIdx &&
+					/"finish_reason"\s*:\s*"/.test(json.slice(frKeyIdx, frKeyIdx + 48));
+				const errIdx = json.indexOf('"error"');
+
+				// Flush a held finish chunk before any other data event, except a
+				// usage-only chunk (whose counts merge into the held chunk below).
+				if (pendingFinishReason !== null && !(hasNonNullUsage && !hasFinishReason)) {
+					emitFinishChunk(undefined);
+				}
+
+				// Error chunk from upstream (e.g., rate limit, quota exhausted)
+				if (errIdx >= 0) {
+					try {
+						const parsed = JSON.parse(json);
+						if (parsed?.error) {
+							streamError = true;
+							streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
+						}
+					} catch { /* ignore parse errors */ }
+					safeEnqueue(encoder.encode(line + '\n'));
+					return;
+				}
+
+				// Usage chunk without finish_reason (e.g. {"choices":[],"usage":{...}})
+				if (hasNonNullUsage && !hasFinishReason) {
+					try {
+						const parsed = JSON.parse(json);
+						if (parsed?.usage && typeof parsed.usage === 'object') {
+							lastPromptTokens = parsed.usage.prompt_tokens || 0;
+							lastCompletionTokens = parsed.usage.completion_tokens || 0;
+							const cache = extractOpenAICacheTokens(parsed.usage);
+							if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
+							if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
+							// Trailing usage-only chunk after a held finish chunk: merge into
+							// the finish chunk and stop so we don't emit a duplicate usage chunk.
+							if (pendingFinishReason !== null && (!Array.isArray(parsed.choices) || parsed.choices.length === 0)) {
+								emitFinishChunk(parsed.usage);
+								return;
+							}
+						}
+					} catch { /* ignore parse errors */ }
+				}
+
+				// Finish event: emit any co-located delta content/reasoning/tool_calls FIRST
+				// so trailing tokens on the finish chunk are never lost, then emit/hold finish.
+				if (hasFinishReason) {
+					try {
+						const parsed = JSON.parse(json);
+						const choice = parsed?.choices?.[0];
+						const delta = choice?.delta;
+						if (delta && typeof delta === 'object') {
+							const hasDeltaPayload =
+								(typeof delta.content === 'string' && delta.content.length > 0) ||
+								(typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+								(typeof delta.reasoning === 'string' && delta.reasoning.length > 0) ||
+								(Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0);
+							if (hasDeltaPayload) {
+								if (!emitNormalizedDelta(parsed, delta)) {
+									const deltaChunk = {
+										...parsed,
+										choices: [{ ...choice, finish_reason: null }],
+									};
+									delete deltaChunk.usage;
+									safeEnqueue(encoder.encode(`data: ${JSON.stringify(deltaChunk)}\n\n`));
+								}
+							}
+						}
+						const usage = parsed?.usage;
+						const hasUsage = usage && typeof usage === 'object';
+						if (hasUsage) {
+							lastPromptTokens = usage.prompt_tokens || 0;
+							lastCompletionTokens = usage.completion_tokens || 0;
+							const cache = extractOpenAICacheTokens(usage);
+							if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
+							if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
+						}
+						const fr = choice?.finish_reason || 'stop';
+						const finishReason = fr === 'stop' ? 'stop' : fr === 'length' ? 'length'
+							: fr === 'tool_calls' ? 'tool_calls' : fr === 'content_filter' ? 'content_filter' : 'stop';
+						pendingFinishReason = finishReason;
+						if (hasUsage) emitFinishChunk(usage);
+					} catch { /* ignore parse errors */ }
+					return;
+				}
+
+				// Normalize Gemini/reasoning deltas (order-independent reasoning_content + content check)
+				const rcIdx = json.indexOf(REASONING_KEY);
+				const needsReasoningRewrite =
+					(rcIdx >= 0 && json.indexOf(CONTENT_KEY) >= 0) ||
+					json.indexOf(REASONING_ALT_KEY) >= 0 ||
+					(isGoogleCompat && (
+						json.indexOf('"extra_content"') >= 0 ||
+						json.indexOf('<') >= 0 ||
+						json.indexOf('\\u003c') >= 0 ||
+						json.indexOf('\\u003C') >= 0 ||
+						(tagParser !== null && tagParser.hasPendingState())
+					));
+
+				if (needsReasoningRewrite) {
+					try {
+						const parsed = JSON.parse(json);
+						const delta = parsed?.choices?.[0]?.delta;
+						if (delta && typeof delta === 'object' && emitNormalizedDelta(parsed, delta)) {
+							return;
+						}
+					} catch { /* fall through to raw passthrough */ }
+				}
+
+				// Normal chunk: zero-parse passthrough
+				safeEnqueue(encoder.encode(line + '\n'));
+			};
+
 			// SSE heartbeat: send comment every 15s to keep connection alive
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			activeHeartbeatTimer = setInterval(() => {
+				if (streamCancelled) return;
 				if (Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
@@ -544,185 +742,53 @@ async function handleOpenAIDirectStream(
 			let firstDrain = true;
 
 			try {
-				while (true) {
+				while (!streamCancelled) {
 					if (firstDrain) {
-						// Process any complete lines already buffered during prefetch before
-						// calling reader.read() — otherwise a single-chunk SSE response would
-						// hit `done: true` on the first read and discard `prefetchBuf`.
 						firstDrain = false;
 					} else {
-						// Idle timeout: abort if upstream sends no data for idleTimeoutMs
 						const { done, value } = await readWithIdleTimeout(reader, timeouts.idleTimeoutMs, 'idle');
 						if (done) break;
 						lastActivity = Date.now();
 						buf += decoder.decode(value, { stream: true });
 					}
 
+					// Scan with moving offset (O(N) instead of O(N^2) per-line slicing)
+					let pos = 0;
 					let nl: number;
-					while ((nl = buf.indexOf('\n')) >= 0) {
-						const line = buf.slice(0, nl);
-						buf = buf.slice(nl + 1);
-
-						if (!line.startsWith('data:')) {
-							controller.enqueue(encoder.encode(line + '\n'));
-							continue;
-						}
-
-						const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-
-					if (json === '[DONE]') {
-						flushTagParser();
-						if (pendingFinishReason !== null) emitFinishChunk(undefined);
-						controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-						doneSent = true;
-						continue;
+					while (!streamCancelled && (nl = buf.indexOf('\n', pos)) >= 0) {
+						const line = buf.slice(pos, nl);
+						pos = nl + 1;
+						processLine(line);
 					}
-
-				// Line-feature scan, computed once per line and reused by every
-				// branch below — the plain-delta fast path pays 3 scans instead of 6.
-				const usageIdx = json.indexOf('"usage"');
-				const frIdx = json.indexOf('"finish_reason":"');
-				const errIdx = json.indexOf('"error"');
-
-				// Flush a held finish chunk before any other data event, except a
-				// usage-only chunk (whose counts merge into the held chunk below).
-				if (pendingFinishReason !== null && !(usageIdx >= 0 && frIdx < 0)) {
-					emitFinishChunk(undefined);
+					if (pos > 0) buf = buf.slice(pos);
 				}
 
-				// Error chunk from upstream (e.g., rate limit, quota exhausted)
-				if (errIdx >= 0) {
-						try {
-							const parsed = JSON.parse(json);
-							if (parsed?.error) {
-								streamError = true;
-								streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
-							}
-						} catch { /* ignore parse errors */ }
-						controller.enqueue(encoder.encode(line + '\n'));
-						continue;
-					}
-
-			// Usage-only chunk (choices empty, usage present — captures token counts from chunks like {"choices":[],"usage":{...}})
-			if (usageIdx >= 0 && frIdx < 0) {
-					try {
-						const parsed = JSON.parse(json);
-						if (parsed?.usage) {
-							lastPromptTokens = parsed.usage.prompt_tokens || 0;
-							lastCompletionTokens = parsed.usage.completion_tokens || 0;
-							// Capture cache hit tokens from the usage chunk (DeepSeek etc.)
-							const cache = extractOpenAICacheTokens(parsed.usage);
-							if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
-							if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
-							// Trailing usage chunk after a held finish chunk (OpenAI/Aliyun
-							// include_usage order): emit the finish chunk WITH usage merged
-							// in, so clients that only read usage from the finish chunk
-							// still see the counts.
-							if (pendingFinishReason !== null) emitFinishChunk(parsed.usage);
-						}
-					} catch { /* ignore parse errors */ }
+				// Flush trailing decoder bytes and any final unterminated SSE line
+				if (!streamCancelled) {
+					buf += decoder.decode();
+					const tailLine = buf.trim();
+					if (tailLine) processLine(tailLine);
 				}
 
-			// Finish event: extract usage, rewrite with our id/created/model
-			if (frIdx >= 0) {
-						try {
-							const parsed = JSON.parse(json);
-							const usage = parsed?.usage;
-							const hasUsage = usage && typeof usage === 'object';
-							if (hasUsage) {
-								lastPromptTokens = usage.prompt_tokens || 0;
-								lastCompletionTokens = usage.completion_tokens || 0;
-								// Capture cache hit tokens from the finish chunk (DeepSeek etc.)
-								const cache = extractOpenAICacheTokens(usage);
-								if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
-								if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
-							}
-							const fr = parsed?.choices?.[0]?.finish_reason || 'stop';
-							const finishReason = fr === 'stop' ? 'stop' : fr === 'length' ? 'length'
-								: fr === 'tool_calls' ? 'tool_calls' : fr === 'content_filter' ? 'content_filter' : 'stop';
-							pendingFinishReason = finishReason;
-							// Providers that embed usage in the finish chunk (DeepSeek etc.)
-							// can emit immediately; otherwise hold the chunk — a trailing
-							// usage-only chunk may still arrive before [DONE].
-							if (hasUsage) emitFinishChunk(usage);
-						} catch { /* ignore parse errors */ }
-						continue;
-					}
-
-					// Normalize Gemini/reasoning deltas:
-					//   - Google `extra_content.google.thought: true` (text in `delta.content`)
-					//   - Google `<thought>...</thought>` tags embedded in `delta.content`
-					//     (Note: Google's JSON serializer escapes `<` as `\u003c`, so we MUST
-					//     scan for both literal `<` and `\u003c` / `\u003C`!)
-					//   - Alternate `delta.reasoning` field → `delta.reasoning_content`
-					//   - Combined `reasoning_content` + `content` in one chunk → split into two events
-					const rcIdx = json.indexOf(REASONING_KEY);
-					const needsReasoningRewrite =
-						(rcIdx >= 0 && json.indexOf(CONTENT_KEY, rcIdx + REASONING_KEY.length) >= 0) ||
-						json.indexOf(REASONING_ALT_KEY) >= 0 ||
-						(isGoogleCompat && (
-							json.indexOf('"extra_content"') >= 0 ||
-							json.indexOf('<') >= 0 ||
-							json.indexOf('\\u003c') >= 0 ||
-							json.indexOf('\\u003C') >= 0 ||
-							(tagParser !== null && tagParser.hasPendingState())
-						));
-
-					if (needsReasoningRewrite) {
-						try {
-							const parsed = JSON.parse(json);
-							const delta = parsed?.choices?.[0]?.delta;
-							if (delta && typeof delta === 'object') {
-								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
-								if (norm.handled) {
-									delete delta.reasoning_content;
-									delete delta.reasoning;
-									delete delta.content;
-									if (delta.extra_content?.google?.thought !== undefined) {
-										delete delta.extra_content.google.thought;
-										if (Object.keys(delta.extra_content.google).length === 0) delete delta.extra_content.google;
-										if (Object.keys(delta.extra_content).length === 0) delete delta.extra_content;
-									}
-									if (norm.reasoning) {
-										const rChunk = JSON.parse(json);
-										rChunk.choices[0].delta = {
-											...(delta.role ? { role: delta.role } : {}),
-											reasoning_content: norm.reasoning,
-										};
-										controller.enqueue(encoder.encode(`data: ${JSON.stringify(rChunk)}\n\n`));
-									}
-									const hasOtherDeltaFields = Object.keys(delta).some((k) => k !== 'role');
-									if (norm.content || hasOtherDeltaFields) {
-										if (norm.content) delta.content = norm.content;
-										controller.enqueue(encoder.encode(`data: ${JSON.stringify(parsed)}\n\n`));
-									}
-									continue;
-								}
-							}
-						} catch { /* fall through to raw passthrough */ }
-					}
-
-					// Normal chunk: pass through unchanged (content, reasoning, tool calls — all native)
-					controller.enqueue(encoder.encode(line + '\n'));
+				if (!streamCancelled && !doneSent && !streamError) {
+					flushTagParser();
+					if (pendingFinishReason !== null) emitFinishChunk(undefined);
+					safeEnqueue(encoder.encode('data: [DONE]\n\n'));
+					doneSent = true;
 				}
-			}
-			// Upstream stream ended. If it never sent an explicit [DONE] (some
-			// providers just close the connection), flush any finish chunk still
-			// held for a trailing usage chunk and terminate the SSE stream properly.
-			if (!doneSent && !streamError) {
-				flushTagParser();
-				if (pendingFinishReason !== null) emitFinishChunk(undefined);
-				controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-				doneSent = true;
-			}
-		} catch (err) {
-				streamError = true;
-				streamErrorMsg = err instanceof Error ? err.message : String(err);
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: streamErrorMsg, type: 'server_error' } })}\n\n`));
-				controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+			} catch (err) {
+				if (!streamCancelled) {
+					streamError = true;
+					streamErrorMsg = err instanceof Error ? err.message : String(err);
+					safeEnqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: streamErrorMsg, type: 'server_error' } })}\n\n`));
+					safeEnqueue(encoder.encode('data: [DONE]\n\n'));
+				}
 			} finally {
-				clearInterval(heartbeatTimer);
-				reader.releaseLock();
+				if (activeHeartbeatTimer) {
+					clearInterval(activeHeartbeatTimer);
+					activeHeartbeatTimer = null;
+				}
+				try { reader.releaseLock(); } catch { /* already released */ }
 				if (execCtx) {
 					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
 					execCtx.waitUntil(recordUsage(env, provider.provider.id, modelId, ip,
@@ -732,12 +798,17 @@ async function handleOpenAIDirectStream(
 						lastCacheRead, lastCacheCreation, clientKeyName,
 					));
 				}
-				// Circuit breaker: only count as success when the stream actually
-				// completed without an internal error (mid-stream failures must not
-				// reset the breaker).
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
+				if (!streamError && !streamCancelled) recordCBSuccess(provider.provider.id);
+				safeClose();
 			}
+		},
+		cancel() {
+			streamCancelled = true;
+			if (activeHeartbeatTimer) {
+				clearInterval(activeHeartbeatTimer);
+				activeHeartbeatTimer = null;
+			}
+			void reader.cancel().catch(() => {});
 		},
 	});
 
@@ -987,6 +1058,9 @@ async function handleOpenAIStream(
 	const reasoningPfx = `data: {"id":"${requestId}","object":"chat.completion.chunk","created":${created},"model":"${escJson(modelId)}","choices":[{"index":0,"delta":{"reasoning_content":"`;
 	const reasoningSfx = `"},"finish_reason":null}]}\n\n`;
 
+	let aiStreamCancelled = false;
+	let aiHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
 	const stream = new ReadableStream({
 		async start(controller) {
 			let contentFiltered = false;
@@ -998,22 +1072,33 @@ async function handleOpenAIStream(
 			// calls in the same response don't collide on index 0 in the client.
 			let toolCallIndex = 0;
 
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (aiStreamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					aiStreamCancelled = true;
+				}
+			};
+
 			// SSE heartbeat: send comment every 15s to keep connection alive
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			aiHeartbeatTimer = setInterval(() => {
+				if (aiStreamCancelled) return;
 				if (Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
 
 			try {
 				for await (const part of parts) {
+					if (aiStreamCancelled) break;
 					lastActivity = Date.now();
 					switch (part.type) {
 				case 'text-delta':
-					controller.enqueue(encoder.encode(chunkPfx + escJson(part.text) + chunkSfx));
+					safeEnqueue(encoder.encode(chunkPfx + escJson(part.text) + chunkSfx));
 					break;
 
 						case 'finish': {
@@ -1021,7 +1106,7 @@ async function handleOpenAIStream(
 							contentFiltered = part.finishReason === 'content-filter';
 							lastPromptTokens = part.totalUsage?.inputTokens || 0;
 							lastCompletionTokens = part.totalUsage?.outputTokens || 0;
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(
 									`data: ${JSON.stringify({
 										id: requestId,
@@ -1043,7 +1128,7 @@ async function handleOpenAIStream(
 									})}\n\n`,
 								),
 							);
-							controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+							safeEnqueue(encoder.encode('data: [DONE]\n\n'));
 							toolCallIndex = 0; // next assistant turn starts fresh
 							break;
 						}
@@ -1055,23 +1140,23 @@ async function handleOpenAIStream(
 							: typeof part.error === 'string'
 								? part.error
 								: JSON.stringify(part.error);
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`data: ${JSON.stringify({
 									error: { message: streamErrorMsg, type: 'server_error' },
 								})}\n\n`,
 							),
 						);
-						controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+						safeEnqueue(encoder.encode('data: [DONE]\n\n'));
 						break;
 					}
 
 				case 'reasoning-delta':
-					controller.enqueue(encoder.encode(reasoningPfx + escJson(part.text) + reasoningSfx));
+					safeEnqueue(encoder.encode(reasoningPfx + escJson(part.text) + reasoningSfx));
 					break;
 
 					case 'tool-call':
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`data: ${JSON.stringify({
 									id: requestId,
@@ -1132,38 +1217,53 @@ async function handleOpenAIStream(
 				);
 			}
 		} catch (err) {
-			streamError = true;
-			if (!contentFiltered) {
-				const errMsg = err instanceof Error
-					? err.message
-					: typeof err === 'string'
-						? err
-						: JSON.stringify(err);
-				if (execCtx) {
-					execCtx.waitUntil(
-						recordUsage(env, provider.provider.id, modelId, ip,
-							{ prompt: 0, completion: 0 }, false,
-							Date.now() - startMs, requestId, true,
-							{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
-							0, 0, clientKeyName,
-						),
-					);
-				}
-				controller.enqueue(
+			if (!aiStreamCancelled) {
+				streamError = true;
+				if (!contentFiltered) {
+					const errMsg = err instanceof Error
+						? err.message
+						: typeof err === 'string'
+							? err
+							: JSON.stringify(err);
+					if (execCtx) {
+						execCtx.waitUntil(
+							recordUsage(env, provider.provider.id, modelId, ip,
+								{ prompt: 0, completion: 0 }, false,
+								Date.now() - startMs, requestId, true,
+								{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
+								0, 0, clientKeyName,
+							),
+						);
+					}
+					safeEnqueue(
 						encoder.encode(
 							`data: ${JSON.stringify({
 								error: { message: errMsg, type: 'server_error' },
 							})}\n\n`,
 						),
 					);
-					controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+					safeEnqueue(encoder.encode('data: [DONE]\n\n'));
 				}
-			} finally {
-				clearInterval(heartbeatTimer);
-				// Circuit breaker: only count as success when the stream completed cleanly.
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
 			}
+		} finally {
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			// Circuit breaker: only count as success when the stream completed cleanly.
+			if (!streamError && !aiStreamCancelled) recordCBSuccess(provider.provider.id);
+			if (!aiStreamCancelled) {
+				try { controller.close(); } catch { /* already closed */ }
+			}
+		}
+		},
+		cancel() {
+			aiStreamCancelled = true;
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			void streamIterator.return?.().catch(() => {});
 		},
 	});
 

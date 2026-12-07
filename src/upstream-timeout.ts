@@ -164,11 +164,19 @@ export async function readWithIdleTimeout<T>(
 	phase: TimeoutPhase = 'idle',
 ): Promise<ReadableStreamReadResult<T>> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	const readPromise = reader.read();
 	try {
 		return await Promise.race([
-			reader.read(),
+			readPromise,
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new UpstreamTimeoutError(phase, timeoutMs)), timeoutMs);
+				timer = setTimeout(() => {
+					const err = new UpstreamTimeoutError(phase, timeoutMs);
+					// Cancel the underlying stream so the abandoned read settles and
+					// caller's `finally { reader.releaseLock() }` does not throw TypeError.
+					readPromise.catch(() => {});
+					void reader.cancel(err).catch(() => {});
+					reject(err);
+				}, timeoutMs);
 			}),
 		]);
 	} finally {

@@ -12,7 +12,7 @@ import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel, getPublicModels } from '../../router.js';
 import { createModelFromProvider } from '../../ai-providers.js';
 import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
-import { recordUsage, extractCacheTokens } from '../../usage.js';
+import { recordUsage, extractCacheTokens, extractOpenAICacheTokens } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
@@ -82,7 +82,7 @@ function escJson(s: string): string {
 // Module-scope so both the route loop and the handler functions can reference it.
 const FATAL_4XX = new Set([400, 401, 403]);
 
-/** Convert Anthropic Messages request to OpenAI-compatible format. */
+/** Convert Anthropic Messages request to OpenAI-compatible format (including tool_use, tool_result, images, and tools). */
 function anthropicToOpenAI(body: Record<string, unknown>): Record<string, unknown> {
 	const messages: Array<Record<string, unknown>> = [];
 	const sysMsg = body.system as string | Array<{ text: string; type: string }> | undefined;
@@ -96,20 +96,95 @@ function anthropicToOpenAI(body: Record<string, unknown>): Record<string, unknow
 		if (typeof content === 'string') {
 			messages.push({ role, content });
 		} else if (Array.isArray(content)) {
-			const text = content
-				.filter((b: any) => b.type === 'text' || b.type === 'tool_result')
-				.map((b: any) => b.text || '')
-				.join('\n');
-			if (text) messages.push({ role, content: text });
+			const textParts: string[] = [];
+			const multimodalParts: Array<Record<string, unknown>> = [];
+			let hasMedia = false;
+			const toolCalls: Array<Record<string, unknown>> = [];
+			const toolResults: Array<Record<string, unknown>> = [];
+
+			for (const b of content as Array<any>) {
+				if (!b || typeof b !== 'object') continue;
+				if (b.type === 'text' && typeof b.text === 'string') {
+					textParts.push(b.text);
+					multimodalParts.push({ type: 'text', text: b.text });
+				} else if (b.type === 'image' && b.source?.data) {
+					hasMedia = true;
+					const mime = b.source.media_type || 'image/png';
+					multimodalParts.push({
+						type: 'image_url',
+						image_url: { url: `data:${mime};base64,${b.source.data}` },
+					});
+				} else if (b.type === 'tool_use' && b.name) {
+					toolCalls.push({
+						id: b.id || `call_${generateMessageId()}`,
+						type: 'function',
+						function: {
+							name: String(b.name),
+							arguments: typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {}),
+						},
+					});
+				} else if (b.type === 'tool_result') {
+					let resultText = '';
+					if (typeof b.content === 'string') {
+						resultText = b.content;
+					} else if (Array.isArray(b.content)) {
+						resultText = b.content
+							.map((sub: any) => (typeof sub === 'string' ? sub : typeof sub?.text === 'string' ? sub.text : JSON.stringify(sub)))
+							.join('\n');
+					} else if (b.content != null) {
+						resultText = JSON.stringify(b.content);
+					}
+					toolResults.push({
+						role: 'tool',
+						tool_call_id: String(b.tool_use_id || ''),
+						content: resultText,
+					});
+				}
+			}
+
+			if (hasMedia || textParts.length > 0 || toolCalls.length > 0) {
+				const outMsg: Record<string, unknown> = {
+					role,
+					content: hasMedia ? multimodalParts : (textParts.join('\n') || (toolCalls.length > 0 ? null : '')),
+				};
+				if (toolCalls.length > 0) outMsg.tool_calls = toolCalls;
+				messages.push(outMsg);
+			}
+			for (const tr of toolResults) messages.push(tr);
 		}
 	}
-	return {
+
+	const req: Record<string, unknown> = {
 		messages,
 		max_tokens: body.max_tokens,
 		temperature: body.temperature,
 		top_p: body.top_p,
 		stop: body.stop_sequences,
 	};
+
+	// Translate Anthropic tools → OpenAI tools
+	if (Array.isArray(body.tools)) {
+		const tools = (body.tools as Array<any>)
+			.filter((t) => t?.name)
+			.map((t) => ({
+				type: 'function',
+				function: {
+					name: String(t.name),
+					description: typeof t.description === 'string' ? t.description : undefined,
+					parameters: t.input_schema && typeof t.input_schema === 'object' ? t.input_schema : { type: 'object', properties: {} },
+				},
+			}));
+		if (tools.length > 0) req.tools = tools;
+	}
+	if (body.tool_choice && typeof body.tool_choice === 'object') {
+		const tc = body.tool_choice as Record<string, any>;
+		if (tc.type === 'auto') req.tool_choice = 'auto';
+		else if (tc.type === 'any') req.tool_choice = 'required';
+		else if (tc.type === 'none') req.tool_choice = 'none';
+		else if (tc.type === 'tool' && tc.name) req.tool_choice = { type: 'function', function: { name: String(tc.name) } };
+	}
+
+	return req;
 }
 
 /** Match AI SDK finishReason → Anthropic stop_reason */
@@ -210,10 +285,15 @@ function generateMessageId(): string {
 
 /**
  * Build extra body headers from explicit extra_body field.
+ * ASCII-escapes non-ASCII codepoints as \uXXXX so Fetch header validation never throws TypeError.
  */
 function buildExtraBodyHeaders(body: Record<string, unknown>): Record<string, string> | undefined {
 	if (!body.extra_body || typeof body.extra_body !== 'object') return undefined;
-	return { 'X-Vega-Extra-Body': JSON.stringify(body.extra_body) };
+	const asciiJson = JSON.stringify(body.extra_body).replace(
+		/[^\x20-\x7E]/g,
+		(ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+	);
+	return { 'X-Vega-Extra-Body': asciiJson };
 }
 
 // ---- Direct fetch handlers (openai type only) ----
@@ -292,7 +372,7 @@ async function handleAnthropicDirectStream(
 	}
 
 	// Prefetch first SSE data line to detect immediate stream errors (rate limits, quota).
-	// If the first chunk is an error, we throw so the failover loop can try the next provider.
+	// Drains all complete lines per chunk so leading comments never stall prefetch.
 	const reader = upstreamResponse.body!.getReader();
 	const decoder = new TextDecoder();
 	let prefetchBuf = '';
@@ -300,50 +380,44 @@ async function handleAnthropicDirectStream(
 	let firstDataLine: string | null = null;
 
 	try {
-		while (true) {
+		prefetchLoop: while (true) {
 			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
-			if (done) break;
-			prefetchBuf += decoder.decode(value, { stream: true });
-
-			const nlIdx = prefetchBuf.indexOf('\n');
-			if (nlIdx < 0) continue;
-
-			const line = prefetchBuf.slice(0, nlIdx);
-			prefetchBuf = prefetchBuf.slice(nlIdx + 1);
-
-			if (line.length === 0 || !line.startsWith('data:')) continue;
-
-			firstDataLine = line;
-			const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-			if (json !== '[DONE]') {
-				try {
-					const parsed = JSON.parse(json);
-					if (parsed?.error) {
-						prefetchError = parsed.error.message || JSON.stringify(parsed.error);
-					}
-				} catch { /* not valid JSON */ }
+			if (done) {
+				prefetchBuf += decoder.decode();
+			} else {
+				prefetchBuf += decoder.decode(value, { stream: true });
 			}
-			break;
+
+			let pos = 0;
+			let nlIdx: number;
+			while ((nlIdx = prefetchBuf.indexOf('\n', pos)) >= 0) {
+				const line = prefetchBuf.slice(pos, nlIdx);
+				pos = nlIdx + 1;
+				if (line.length === 0 || !line.startsWith('data:')) continue;
+				firstDataLine = line;
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json !== '[DONE]') {
+					try {
+						const parsed = JSON.parse(json);
+						if (parsed?.error) {
+							prefetchError = parsed.error.message || JSON.stringify(parsed.error);
+						}
+					} catch { /* not valid JSON */ }
+				}
+				prefetchBuf = prefetchBuf.slice(pos);
+				break prefetchLoop;
+			}
+			if (pos > 0) prefetchBuf = prefetchBuf.slice(pos);
+			if (done) break;
 		}
 	} catch (err) {
 		reader.releaseLock();
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
-				0, 0, clientKeyName));
-		}
 		throw err;
 	}
 
 	if (prefetchError) {
+		await reader.cancel().catch(() => {});
 		reader.releaseLock();
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: prefetchError.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
 		throw new Error(`Upstream stream error: ${prefetchError}`);
 	}
 
@@ -358,26 +432,8 @@ async function handleAnthropicDirectStream(
 	// OpenAI tool calls stream as fragments keyed by index: { id, name, arguments(partial) }
 	const toolCallAcc = new Map<number, { id: string; name: string; args: string }>();
 
-	/** Close the currently open content block, if any. */
-	function closeBlock(controller: ReadableStreamDefaultController<Uint8Array>) {
-		if (openBlockType !== 'none') {
-			controller.enqueue(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: contentIndex - 1 })}\n\n`));
-			openBlockType = 'none';
-		}
-	}
-
-	/** Open a new content block of the given type at the next index (closing the current one). */
-	function openBlock(controller: ReadableStreamDefaultController<Uint8Array>, type: 'thinking' | 'text') {
-		closeBlock(controller);
-		const contentBlock = type === 'thinking'
-			? { type: 'thinking', thinking: '' }
-			: { type: 'text', text: '' };
-		controller.enqueue(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
-			type: 'content_block_start', index: contentIndex, content_block: contentBlock,
-		})}\n\n`));
-		openBlockType = type;
-		contentIndex++;
-	}
+	let streamCancelled = false;
+	let activeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
 	const stream = new ReadableStream({
 		async start(controller) {
@@ -385,56 +441,186 @@ async function handleAnthropicDirectStream(
 			let streamErrorMsg = '';
 			let lastInputTokens = 0;
 			let lastOutputTokens = 0;
-			// Anthropic clients read output_tokens from message_delta. OpenAI-style
-			// providers following the include_usage convention (Aliyun MaaS/DashScope,
-			// OpenAI) send usage in a SEPARATE chunk AFTER finish_reason — so a finish
-			// without usage is HELD until the usage chunk arrives or the stream ends,
-			// otherwise message_delta would report output_tokens: 0.
+			let lastCacheRead = 0;
+			let lastCacheCreation = 0;
 			let pendingFinishStopReason: string | null = null;
+			const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
+
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (streamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					streamCancelled = true;
+				}
+			};
+			const safeClose = () => {
+				if (streamCancelled) return;
+				try {
+					controller.close();
+				} catch { /* already closed */ }
+			};
+
+			const closeBlock = () => {
+				if (openBlockType !== 'none') {
+					safeEnqueue(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: contentIndex - 1 })}\n\n`));
+					openBlockType = 'none';
+				}
+			};
+			const openBlock = (type: 'thinking' | 'text') => {
+				closeBlock();
+				const contentBlock = type === 'thinking'
+					? { type: 'thinking', thinking: '' }
+					: { type: 'text', text: '' };
+				safeEnqueue(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
+					type: 'content_block_start', index: contentIndex, content_block: contentBlock,
+				})}\n\n`));
+				openBlockType = type;
+				contentIndex++;
+			};
+			const flushTagParser = () => {
+				if (!tagParser) return;
+				const tail = tagParser.flush();
+				if (tail.reasoning) {
+					if (openBlockType !== 'thinking') openBlock('thinking');
+					safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+						type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: tail.reasoning },
+					})}\n\n`));
+				}
+				if (tail.content) {
+					if (openBlockType !== 'text') openBlock('text');
+					safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+						type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: tail.content },
+					})}\n\n`));
+				}
+			};
 			const emitAnthropicFinish = () => {
-				closeBlock(controller);
-				// Emit accumulated tool calls as tool_use blocks
+				// Flush buffered <thought> / content BEFORE closing blocks and sending message_stop!
+				flushTagParser();
+				closeBlock();
 				for (const [, tc] of toolCallAcc) {
-					controller.enqueue(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
+					safeEnqueue(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
 						type: 'content_block_start', index: contentIndex,
 						content_block: { type: 'tool_use', id: tc.id || `toolu_${generateMessageId()}`, name: tc.name || '', input: {} },
 					})}\n\n`));
-					controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+					safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
 						type: 'content_block_delta', index: contentIndex,
 						delta: { type: 'input_json_delta', partial_json: tc.args || '{}' },
 					})}\n\n`));
-					controller.enqueue(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: contentIndex })}\n\n`));
+					safeEnqueue(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: contentIndex })}\n\n`));
 					contentIndex++;
 				}
 				toolCallAcc.clear();
-				controller.enqueue(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({
+				safeEnqueue(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({
 					type: 'message_delta', delta: { stop_reason: mapStopReasonOpenAI(pendingFinishStopReason!), stop_sequence: null }, usage: { output_tokens: lastOutputTokens },
 				})}\n\n`));
-				controller.enqueue(encoder.encode(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`));
+				safeEnqueue(encoder.encode(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`));
 				pendingFinishStopReason = null;
+			};
+
+			const processLine = (line: string) => {
+				if (streamCancelled || !line.startsWith('data:')) return;
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json === '[DONE]') return;
+
+				try {
+					const parsed = JSON.parse(json);
+					const choice = parsed?.choices?.[0];
+					const delta = choice?.delta;
+					const usage = parsed?.usage;
+
+					// Error chunk from upstream
+					if (parsed?.error) {
+						streamError = true;
+						streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
+						if (pendingFinishStopReason !== null) emitAnthropicFinish();
+						safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
+							type: 'error',
+							error: { type: 'api_error', message: streamErrorMsg },
+						})}\n\n`));
+						return;
+					}
+
+					if (usage && typeof usage === 'object') {
+						lastInputTokens = usage.prompt_tokens || 0;
+						lastOutputTokens = usage.completion_tokens || 0;
+						const cache = extractOpenAICacheTokens(usage);
+						if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
+						if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
+					}
+
+					const isUsageOnly = !!(usage && typeof usage === 'object' && (!parsed?.choices || parsed.choices.length === 0));
+					if (isUsageOnly) {
+						if (pendingFinishStopReason !== null) emitAnthropicFinish();
+						return;
+					}
+
+					if (pendingFinishStopReason !== null) {
+						emitAnthropicFinish();
+					}
+
+					// Process delta content/reasoning/tool_calls BEFORE finish_reason so
+					// trailing tokens co-located on the finish chunk are never dropped.
+					if (delta && typeof delta === 'object') {
+						const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+						if (norm.reasoning) {
+							if (openBlockType !== 'thinking') openBlock('thinking');
+							safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+								type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: norm.reasoning },
+							})}\n\n`));
+						}
+						if (norm.content) {
+							if (openBlockType !== 'text') openBlock('text');
+							safeEnqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
+								type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: norm.content },
+							})}\n\n`));
+						}
+					}
+
+					if (Array.isArray(delta?.tool_calls)) {
+						for (const tcc of delta.tool_calls) {
+							const idx = typeof tcc.index === 'number' ? tcc.index : 0;
+							let acc = toolCallAcc.get(idx);
+							if (!acc) {
+								acc = { id: '', name: '', args: '' };
+								toolCallAcc.set(idx, acc);
+							}
+							if (tcc.id) acc.id = tcc.id;
+							const fn = tcc.function;
+							if (fn?.name) acc.name = fn.name;
+							if (typeof fn?.arguments === 'string') acc.args += fn.arguments;
+						}
+					}
+
+					// Finish event
+					if (choice?.finish_reason && choice.finish_reason !== 'null' && choice.finish_reason !== null) {
+						pendingFinishStopReason = choice.finish_reason;
+						if (usage && typeof usage === 'object') emitAnthropicFinish();
+					}
+				} catch { /* skip malformed line */ }
 			};
 
 			// SSE heartbeat: send comment every 15s to keep connection alive
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			activeHeartbeatTimer = setInterval(() => {
+				if (streamCancelled) return;
 				if (Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
 
 			let buf = prefetchBuf;
 			let firstDrain = true;
-			const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
 			// Emit message_start
-			controller.enqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify({
+			safeEnqueue(encoder.encode(`event: message_start\ndata: ${JSON.stringify({
 				type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', content: [], model: rawModelId, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
 			})}\n\n`));
 
 			try {
-				while (true) {
+				while (!streamCancelled) {
 					if (firstDrain) {
 						firstDrain = false;
 					} else {
@@ -444,123 +630,66 @@ async function handleAnthropicDirectStream(
 						buf += decoder.decode(value, { stream: true });
 					}
 
+					let pos = 0;
 					let nl: number;
-					while ((nl = buf.indexOf('\n')) >= 0) {
-						const line = buf.slice(0, nl);
-						buf = buf.slice(nl + 1);
-						if (!line.startsWith('data:')) continue;
-						const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-						if (json === '[DONE]') continue;
-
-					try {
-						const parsed = JSON.parse(json);
-						const choice = parsed?.choices?.[0];
-						const delta = choice?.delta;
-						const usage = parsed?.usage;
-
-					// Error chunk from upstream (e.g., rate limit, quota exhausted)
-					if (parsed?.error) {
-						streamError = true;
-						streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
-						if (pendingFinishStopReason !== null) emitAnthropicFinish();
-						continue;
+					while (!streamCancelled && (nl = buf.indexOf('\n', pos)) >= 0) {
+						const line = buf.slice(pos, nl);
+						pos = nl + 1;
+						processLine(line);
 					}
+					if (pos > 0) buf = buf.slice(pos);
+				}
 
-					// Usage-only chunk (choices empty, usage present — captures token counts)
-					if (parsed?.usage && (!parsed?.choices || parsed.choices.length === 0)) {
-						lastInputTokens = parsed.usage.prompt_tokens || 0;
-						lastOutputTokens = parsed.usage.completion_tokens || 0;
-						// Trailing usage chunk after a held finish event: emit the finish
-						// now so message_delta carries the real output_tokens.
-						if (pendingFinishStopReason !== null) emitAnthropicFinish();
-					}
+				if (!streamCancelled) {
+					buf += decoder.decode();
+					const tailLine = buf.trim();
+					if (tailLine) processLine(tailLine);
+				}
 
-					// Flush a held finish event before any other event (usage-only
-					// chunks merge their counts into the held finish instead).
-					if (pendingFinishStopReason !== null && !(parsed?.usage && (!parsed?.choices || parsed.choices.length === 0))) {
+				if (!streamCancelled && !streamError) {
+					if (pendingFinishStopReason !== null) {
 						emitAnthropicFinish();
-					}
-
-						// Accumulate OpenAI tool-call fragments → Anthropic tool_use blocks (emitted on finish)
-						if (Array.isArray(delta?.tool_calls)) {
-							for (const tcc of delta.tool_calls) {
-								const idx = typeof tcc.index === 'number' ? tcc.index : 0;
-								let acc = toolCallAcc.get(idx);
-								if (!acc) {
-									acc = { id: '', name: '', args: '' };
-									toolCallAcc.set(idx, acc);
-								}
-								if (tcc.id) acc.id = tcc.id;
-								const fn = tcc.function;
-								if (fn?.name) acc.name = fn.name;
-								if (typeof fn?.arguments === 'string') acc.args += fn.arguments;
-							}
+					} else {
+						flushTagParser();
+						if (openBlockType !== 'none' || toolCallAcc.size > 0) {
+							pendingFinishStopReason = toolCallAcc.size > 0 ? 'tool_calls' : 'stop';
+							emitAnthropicFinish();
 						}
-
-					// Finish event
-					if (choice?.finish_reason && choice.finish_reason !== 'null' && choice.finish_reason !== null) {
-							if (usage) { lastInputTokens = usage.prompt_tokens || 0; lastOutputTokens = usage.completion_tokens || 0; }
-							pendingFinishStopReason = choice.finish_reason;
-							// Emit immediately when usage rides on the finish chunk itself
-							// (DeepSeek etc.); otherwise hold for a possible trailing
-							// usage-only chunk (OpenAI/Aliyun include_usage order).
-							if (usage) emitAnthropicFinish();
-							continue;
-						}
-
-							// Normalize Gemini/reasoning deltas → Anthropic thinking & text blocks
-							if (delta && typeof delta === 'object') {
-								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
-								if (norm.reasoning) {
-									if (openBlockType !== 'thinking') openBlock(controller, 'thinking');
-									controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-										type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: norm.reasoning },
-									})}\n\n`));
-								}
-								if (norm.content) {
-									if (openBlockType !== 'text') openBlock(controller, 'text');
-									controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-										type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: norm.content },
-									})}\n\n`));
-								}
-							}
-						} catch { /* skip */ }
 					}
 				}
-				if (tagParser && !streamError) {
-					const tail = tagParser.flush();
-					if (tail.reasoning) {
-						if (openBlockType !== 'thinking') openBlock(controller, 'thinking');
-						controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-							type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'thinking_delta', thinking: tail.reasoning },
-						})}\n\n`));
-					}
-					if (tail.content) {
-						if (openBlockType !== 'text') openBlock(controller, 'text');
-						controller.enqueue(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({
-							type: 'content_block_delta', index: contentIndex - 1, delta: { type: 'text_delta', text: tail.content },
-						})}\n\n`));
-					}
-				}
-				// Stream ended: flush any finish event still held for a usage chunk.
-				if (pendingFinishStopReason !== null && !streamError) emitAnthropicFinish();
 			} catch (err) {
-				streamError = true;
-				streamErrorMsg = err instanceof Error ? err.message : String(err);
+				if (!streamCancelled) {
+					streamError = true;
+					streamErrorMsg = err instanceof Error ? err.message : String(err);
+					safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
+						type: 'error',
+						error: { type: 'api_error', message: streamErrorMsg },
+					})}\n\n`));
+				}
 			} finally {
-				clearInterval(heartbeatTimer);
-				reader.releaseLock();
+				if (activeHeartbeatTimer) {
+					clearInterval(activeHeartbeatTimer);
+					activeHeartbeatTimer = null;
+				}
+				try { reader.releaseLock(); } catch { /* already released */ }
 				if (execCtx) {
 					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
 					execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 						{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
 						streamError ? { errorType: errType, errorMessage: streamErrorMsg.slice(0, 300) } : {},
-						0, 0, clientKeyName));
+						lastCacheRead, lastCacheCreation, clientKeyName));
 				}
-				// Circuit breaker: only count as success when the stream completed cleanly.
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
+				if (!streamError && !streamCancelled) recordCBSuccess(provider.provider.id);
+				safeClose();
 			}
+		},
+		cancel() {
+			streamCancelled = true;
+			if (activeHeartbeatTimer) {
+				clearInterval(activeHeartbeatTimer);
+				activeHeartbeatTimer = null;
+			}
+			void reader.cancel().catch(() => {});
 		},
 	});
 
@@ -643,15 +772,35 @@ async function handleAnthropicDirectNonStream(
 	const msg = choice?.message || {};
 	const usage = data.usage || {};
 
+	const cache = extractOpenAICacheTokens(usage);
 	if (execCtx) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 		{ prompt: usage.prompt_tokens || 0, completion: usage.completion_tokens || 0 },
-		true, Date.now() - startMs, requestId, false, {}, 0, 0, clientKeyName));
+		true, Date.now() - startMs, requestId, false, {}, cache.cacheReadInputTokens, cache.cacheCreationInputTokens, clientKeyName));
 
 	const sr = mapStopReasonOpenAI(choice?.finish_reason || 'stop');
 	const normalized = normalizeMessageReasoning(msg, isGoogleCompat);
 	const contentBlocks: Array<Record<string, unknown>> = [];
 	if (normalized.reasoning) contentBlocks.push({ type: 'thinking', thinking: normalized.reasoning });
-	contentBlocks.push({ type: 'text', text: normalized.content || '' });
+	if (normalized.content || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+		contentBlocks.push({ type: 'text', text: normalized.content || '' });
+	}
+	if (Array.isArray(msg.tool_calls)) {
+		for (const tc of msg.tool_calls) {
+			const fn = tc?.function || tc;
+			let parsedInput: unknown = {};
+			if (typeof fn?.arguments === 'string') {
+				try { parsedInput = JSON.parse(fn.arguments); } catch { parsedInput = {}; }
+			} else if (fn?.arguments && typeof fn.arguments === 'object') {
+				parsedInput = fn.arguments;
+			}
+			contentBlocks.push({
+				type: 'tool_use',
+				id: tc?.id || `toolu_${generateMessageId()}`,
+				name: String(fn?.name || ''),
+				input: parsedInput,
+			});
+		}
+	}
 
 	return new Response(JSON.stringify({
 		id: generateMessageId(), type: 'message', role: 'assistant',
@@ -793,21 +942,33 @@ async function handleAnthropicStream(
 	let reasoningDeltaPfx = '';
 	let reasoningDeltaSfx = '';
 
+	let aiStreamCancelled = false;
+	let aiHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
 	const stream = new ReadableStream({
 		async start(controller) {
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (aiStreamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					aiStreamCancelled = true;
+				}
+			};
 			// SSE heartbeat: send comment every 15s to keep connection alive
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			aiHeartbeatTimer = setInterval(() => {
+				if (aiStreamCancelled) return;
 				if (Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
 
 			try {
 				// Send message_start
-				controller.enqueue(
+				safeEnqueue(
 					encoder.encode(
 						`event: message_start\ndata: ${JSON.stringify({
 							type: 'message_start',
@@ -826,12 +987,13 @@ async function handleAnthropicStream(
 				);
 
 				for await (const part of parts) {
+					if (aiStreamCancelled) break;
 					lastActivity = Date.now();
 					switch (part.type) {
 					case 'text-start':
 						textDeltaPfx = `event: content_block_delta\ndata: {"type":"content_block_delta","index":${contentIndex},"delta":{"type":"text_delta","text":"`;
 						textDeltaSfx = `"}}\n\n`;
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: content_block_start\ndata: ${JSON.stringify({
 									type: 'content_block_start',
@@ -843,11 +1005,11 @@ async function handleAnthropicStream(
 						break;
 
 					case 'text-delta':
-						controller.enqueue(encoder.encode(textDeltaPfx + escJson(part.text) + textDeltaSfx));
+						safeEnqueue(encoder.encode(textDeltaPfx + escJson(part.text) + textDeltaSfx));
 						break;
 
 						case 'text-end':
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(
 									`event: content_block_stop\ndata: ${JSON.stringify({
 										type: 'content_block_stop',
@@ -862,7 +1024,7 @@ async function handleAnthropicStream(
 							const stopReason = mapStopReason(part.finishReason);
 							lastInputTokens = part.totalUsage?.inputTokens || 0;
 							lastOutputTokens = part.totalUsage?.outputTokens || 0;
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(
 									`event: message_delta\ndata: ${JSON.stringify({
 										type: 'message_delta',
@@ -874,7 +1036,7 @@ async function handleAnthropicStream(
 									})}\n\n`,
 								),
 							);
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(
 									`event: message_stop\ndata: ${JSON.stringify({
 										type: 'message_stop',
@@ -891,7 +1053,7 @@ async function handleAnthropicStream(
 							: typeof part.error === 'string'
 								? part.error
 								: JSON.stringify(part.error);
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: error\ndata: ${JSON.stringify({
 									type: 'error',
@@ -905,7 +1067,7 @@ async function handleAnthropicStream(
 				case 'reasoning-start':
 					reasoningDeltaPfx = `event: content_block_delta\ndata: {"type":"content_block_delta","index":${contentIndex},"delta":{"type":"thinking_delta","thinking":"`;
 					reasoningDeltaSfx = `"}}\n\n`;
-					controller.enqueue(
+					safeEnqueue(
 						encoder.encode(
 							`event: content_block_start\ndata: ${JSON.stringify({
 								type: 'content_block_start',
@@ -917,11 +1079,11 @@ async function handleAnthropicStream(
 					break;
 
 				case 'reasoning-delta':
-					controller.enqueue(encoder.encode(reasoningDeltaPfx + escJson(part.text) + reasoningDeltaSfx));
+					safeEnqueue(encoder.encode(reasoningDeltaPfx + escJson(part.text) + reasoningDeltaSfx));
 					break;
 
 					case 'reasoning-end':
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: content_block_stop\ndata: ${JSON.stringify({
 									type: 'content_block_stop',
@@ -933,7 +1095,7 @@ async function handleAnthropicStream(
 						break;
 
 					case 'tool-call':
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: content_block_start\ndata: ${JSON.stringify({
 									type: 'content_block_start',
@@ -947,7 +1109,7 @@ async function handleAnthropicStream(
 								})}\n\n`,
 							),
 						);
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: content_block_delta\ndata: ${JSON.stringify({
 									type: 'content_block_delta',
@@ -959,7 +1121,7 @@ async function handleAnthropicStream(
 								})}\n\n`,
 							),
 						);
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(
 								`event: content_block_stop\ndata: ${JSON.stringify({
 									type: 'content_block_stop',
@@ -1004,23 +1166,24 @@ async function handleAnthropicStream(
 				);
 			}
 		} catch (err) {
-			streamError = true;
-			const errMsg = err instanceof Error
-				? err.message
-				: typeof err === 'string'
-					? err
-					: JSON.stringify(err);
-			if (execCtx) {
-				execCtx.waitUntil(
-					recordUsage(env, provider.provider.id, rawModelId, ip,
-						{ prompt: 0, completion: 0 }, false,
-						Date.now() - startMs, requestId, true,
-						{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
-						0, 0, clientKeyName,
-					),
-				);
-			}
-			controller.enqueue(
+			if (!aiStreamCancelled) {
+				streamError = true;
+				const errMsg = err instanceof Error
+					? err.message
+					: typeof err === 'string'
+						? err
+						: JSON.stringify(err);
+				if (execCtx) {
+					execCtx.waitUntil(
+						recordUsage(env, provider.provider.id, rawModelId, ip,
+							{ prompt: 0, completion: 0 }, false,
+							Date.now() - startMs, requestId, true,
+							{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
+							0, 0, clientKeyName,
+						),
+					);
+				}
+				safeEnqueue(
 					encoder.encode(
 						`event: error\ndata: ${JSON.stringify({
 							type: 'error',
@@ -1028,12 +1191,25 @@ async function handleAnthropicStream(
 						})}\n\n`,
 					),
 				);
-			} finally {
-				clearInterval(heartbeatTimer);
-				// Circuit breaker: only count as success when the stream completed cleanly.
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
 			}
+		} finally {
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			if (!streamError && !aiStreamCancelled) recordCBSuccess(provider.provider.id);
+			if (!aiStreamCancelled) {
+				try { controller.close(); } catch { /* already closed */ }
+			}
+		}
+		},
+		cancel() {
+			aiStreamCancelled = true;
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			void streamIterator.return?.().catch(() => {});
 		},
 	});
 

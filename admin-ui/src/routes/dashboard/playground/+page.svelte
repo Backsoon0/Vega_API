@@ -332,6 +332,41 @@
 		const startAt = performance.now();
 		let firstTokenAt: number | null = null;
 
+		// Coalesce high-frequency SSE chunks per animation frame so Markdown + KaTeX
+		// never re-parses hundreds of times per second during fast token streams.
+		let pendingContent = "";
+		let pendingReasoning = "";
+		let rafId: number | null = null;
+		const flushPending = () => {
+			if (rafId !== null) {
+				cancelAnimationFrame(rafId);
+				rafId = null;
+			}
+			let changed = false;
+			if (pendingContent) {
+				messages[assistantIdx].content += pendingContent;
+				pendingContent = "";
+				changed = true;
+			}
+			if (pendingReasoning) {
+				if (!messages[assistantIdx].reasoning) {
+					messages[assistantIdx].reasoning = "";
+				}
+				messages[assistantIdx].reasoning += pendingReasoning;
+				pendingReasoning = "";
+				changed = true;
+			}
+			if (changed) scrollToBottom();
+		};
+		const scheduleFlush = () => {
+			if (rafId === null) {
+				rafId = requestAnimationFrame(() => {
+					rafId = null;
+					flushPending();
+				});
+			}
+		};
+
 		try {
 			for await (const event of playgroundChat(
 				selectedProviderId,
@@ -343,36 +378,37 @@
 					case "text-delta":
 						if (event.text) {
 							if (firstTokenAt == null) firstTokenAt = performance.now();
-							messages[assistantIdx].content += event.text;
-							scrollToBottom();
+							pendingContent += event.text;
+							scheduleFlush();
 						}
 						break;
 					case "reasoning-delta":
 						if (event.text) {
 							if (firstTokenAt == null) firstTokenAt = performance.now();
-							if (!messages[assistantIdx].reasoning) {
-								messages[assistantIdx].reasoning = "";
-							}
-							messages[assistantIdx].reasoning += event.text;
-							scrollToBottom();
+							pendingReasoning += event.text;
+							scheduleFlush();
 						}
 						break;
 					case "done":
+						flushPending();
 						if (event.usage) {
 							messages[assistantIdx].usage = event.usage;
 							tokenUsage = event.usage;
 						}
 						break;
 					case "error":
+						flushPending();
 						messages[assistantIdx].error = event.message || "未知错误";
 						break;
 				}
 			}
 		} catch (err: any) {
+			flushPending();
 			if (err.name !== "AbortError") {
 				messages[assistantIdx].error = err.message || "请求失败";
 			}
 		} finally {
+			flushPending();
 			messages[assistantIdx].durationMs = Math.round(performance.now() - startAt);
 			if (firstTokenAt != null && streamMode) {
 				messages[assistantIdx].ttftMs = Math.round(firstTokenAt - startAt);

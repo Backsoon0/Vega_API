@@ -9,9 +9,8 @@ import type { Provider } from './types.js';
 import { getVertexAccessToken, isVertexApiKeyMode } from './google-auth.js';
 
 // Cache of the verified working base URL for each Vertex model, keyed by
-// `${projectId}:${modelId}`. Avoids re-running the 404 fallback on every request
-// (the model is typically at one location, so after the first request we hit it
-// directly and skip the extra failing HTTP round-trip).
+// `${projectId}:${location}:${modelId}`. Avoids re-running the 404 fallback on
+// every request while keeping regional providers isolated.
 const vertexBaseCache = new Map<string, string>();
 
 // ---- AI SDK Model Factory ----
@@ -64,7 +63,7 @@ export function createModelFromProvider(
 			// host when `loc === 'global'`, so skip it there. If we already learned a
 			// working base for this model, put it first so the 404 fallback isn't
 			// re-run on every request (which was costing latency).
-			const cacheKey = `${projectId}:${modelId}`;
+			const cacheKey = `${projectId}:${loc}:${modelId}`;
 			const cachedBase = vertexBaseCache.get(cacheKey);
 			const candidatesRaw: string[] = [];
 			if (loc !== 'global') {
@@ -77,10 +76,10 @@ export function createModelFromProvider(
 			const candidates = [...new Set(candidatesRaw)];
 			const primaryBase = candidates[0];
 
-			// Fetch wrapper: injects the JWT Bearer token (JWT mode) and, on any
-			// non-2xx, retries the other candidate base URLs (guarding each attempt
-			// so a network error on one host can't break the chain). On success it
-			// caches the working base to skip the fallback next time.
+			// Fetch wrapper: injects the JWT Bearer token (JWT mode) and, ONLY on 404
+			// or network failure (never on 400/401/403/429/500), tries the alternate
+			// candidate base URLs. Cancels discarded response bodies and caches the
+			// working base on success.
 			const vertexFetch = async (url: any, init?: any): Promise<Response> => {
 				const run = async (u: any): Promise<Response> => {
 					const headers = new Headers(init?.headers);
@@ -96,32 +95,52 @@ export function createModelFromProvider(
 				const ok = (r: Response) => r.status >= 200 && r.status < 300;
 				const sameBase = typeof url === 'string' && url.startsWith(primaryBase);
 
-				let resp: Response;
+				let resp: Response | null = null;
+				let shouldFallback = false;
 				try {
 					resp = await run(url);
+					shouldFallback = resp.status === 404;
 				} catch (err) {
 					console.error(`[vega:vertex] fetch error on "${url}": ${(err as Error)?.message} (model "${modelId}")`);
-					resp = new Response(JSON.stringify({ error: { message: 'Vertex fetch failed', type: 'server_error' } }), { status: 502 });
+					shouldFallback = true;
 				}
 
-				if (!sameBase) return resp;
+				if (!sameBase) {
+					return resp ?? new Response(JSON.stringify({ error: { message: 'Vertex fetch failed', type: 'server_error' } }), { status: 502 });
+				}
 
 				let workingBase = primaryBase;
-				if (!ok(resp)) {
+				if (shouldFallback) {
 					for (const alt of candidates.slice(1)) {
 						if (alt === primaryBase) continue;
 						const altUrl = alt + url.slice(primaryBase.length);
+						let altResp: Response;
 						try {
-							resp = await run(altUrl);
+							altResp = await run(altUrl);
 						} catch (err) {
 							console.error(`[vega:vertex] fetch error on "${altUrl}": ${(err as Error)?.message}`);
 							continue;
 						}
-						if (ok(resp)) { workingBase = alt; break; }
+						if (ok(altResp)) {
+							if (resp) void resp.body?.cancel().catch(() => {});
+							resp = altResp;
+							workingBase = alt;
+							break;
+						}
+						// If alt returned a non-404 status (e.g. 429/400/403), the endpoint exists — stop probing.
+						if (altResp.status !== 404) {
+							if (resp) void resp.body?.cancel().catch(() => {});
+							resp = altResp;
+							break;
+						}
+						if (resp) void resp.body?.cancel().catch(() => {});
+						resp = altResp;
 					}
 				}
-				if (ok(resp) && workingBase !== primaryBase) vertexBaseCache.set(cacheKey, workingBase);
-				return resp;
+				const finalResp =
+					resp ?? new Response(JSON.stringify({ error: { message: 'Vertex fetch failed', type: 'server_error' } }), { status: 502 });
+				if (ok(finalResp) && workingBase !== primaryBase) vertexBaseCache.set(cacheKey, workingBase);
+				return finalResp;
 			};
 
 			const google = createGoogleGenerativeAI({

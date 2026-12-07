@@ -196,7 +196,10 @@ export function normalizeGoogleOpenAIThinking(
 	} else {
 		// Default for Gemini thinking models: let Google pick its dynamic budget/level,
 		// and opt in to returning thought summaries so clients can display them.
+		// Strip any unrecognized reasoning_effort so Google never rejects the
+		// combination of reasoning_effort + extra_body.google.thinking_config.
 		nextTc.include_thoughts = true;
+		delete copy.reasoning_effort;
 	}
 
 	copy.extra_body = {

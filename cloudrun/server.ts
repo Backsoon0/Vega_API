@@ -49,22 +49,36 @@ function cacheControlFor(filePath: string, staticRoot: string): string {
 	return 'public, max-age=3600';
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
+interface CachedAsset {
+	body: Uint8Array;
+	contentType: string;
+	cacheControl: string;
+	etag: string;
+	mtimeMs: number;
+	size: number;
+}
+
+const MAX_CACHED_ASSET_BYTES = 2 * 1024 * 1024;
+const MAX_CACHED_ASSETS = 128;
+
+async function statRegularFile(filePath: string): Promise<{ size: number; mtimeMs: number } | null> {
 	try {
 		const s = await fs.stat(filePath);
-		return s.isFile();
+		return s.isFile() ? { size: s.size, mtimeMs: s.mtimeMs } : null;
 	} catch {
-		return false;
+		return null;
 	}
 }
 
 /**
  * Create a Cloudflare-ASSETS-compatible static file fetcher backed by disk
- * (`admin-ui/build` by default) with SPA fallback to `index.html`.
+ * (`admin-ui/build` by default) with SPA fallback to `index.html`, ETag/304
+ * support, and bounded in-memory caching for immutable/static assets.
  */
 export function createStaticAssetsFetcher(staticDir: string): Env['ASSETS'] {
 	const staticRoot = path.resolve(staticDir);
 	const indexPath = path.join(staticRoot, 'index.html');
+	const cache = new Map<string, CachedAsset>();
 
 	return {
 		async fetch(request: Request): Promise<Response> {
@@ -90,30 +104,54 @@ export function createStaticAssetsFetcher(staticDir: string): Env['ASSETS'] {
 			}
 
 			let target: string | null = null;
-			if (relPath && (await isRegularFile(candidate))) {
+			let stat: { size: number; mtimeMs: number } | null = null;
+			if (relPath && (stat = await statRegularFile(candidate))) {
 				target = candidate;
 			} else if (!relPath || !path.extname(relPath)) {
 				// Directory index or SPA client route → serve index.html
 				const dirIndex = path.join(candidate, 'index.html');
-				if (relPath && dirIndex.startsWith(staticRoot + path.sep) && (await isRegularFile(dirIndex))) {
+				if (relPath && dirIndex.startsWith(staticRoot + path.sep) && (stat = await statRegularFile(dirIndex))) {
 					target = dirIndex;
-				} else if (await isRegularFile(indexPath)) {
+				} else if ((stat = await statRegularFile(indexPath))) {
 					target = indexPath;
 				}
 			}
 
-			if (!target) {
+			if (!target || !stat) {
 				return new Response('Not Found', { status: 404 });
 			}
 
+			const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+			const contentType = mimeTypeFor(target);
+			const cacheControl = cacheControlFor(target, staticRoot);
 			const headers = new Headers({
-				'content-type': mimeTypeFor(target),
-				'cache-control': cacheControlFor(target, staticRoot),
+				'content-type': contentType,
+				'cache-control': cacheControl,
+				'etag': etag,
+				'content-length': String(stat.size),
 			});
+
+			const ifNoneMatch = request.headers.get('if-none-match');
+			if (ifNoneMatch && ifNoneMatch.trim() === etag) {
+				return new Response(null, { status: 304, headers });
+			}
 			if (method === 'HEAD') {
 				return new Response(null, { status: 200, headers });
 			}
+
+			const cached = cache.get(target);
+			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+				return new Response(cached.body, { status: 200, headers });
+			}
+
 			const body = await fs.readFile(target);
+			if (stat.size <= MAX_CACHED_ASSET_BYTES) {
+				if (cache.size >= MAX_CACHED_ASSETS) {
+					const oldestKey = cache.keys().next().value;
+					if (oldestKey !== undefined) cache.delete(oldestKey);
+				}
+				cache.set(target, { body, contentType, cacheControl, etag, mtimeMs: stat.mtimeMs, size: stat.size });
+			}
 			return new Response(body, { status: 200, headers });
 		},
 	};
@@ -196,9 +234,19 @@ export function startServer(): http.Server {
 		});
 	});
 
+	let shuttingDown = false;
 	const shutdown = (signal: string) => {
+		if (shuttingDown) return;
+		shuttingDown = true;
 		console.log(`Received ${signal}, shutting down gracefully...`);
-		server.close(() => process.exit(0));
+		// Force exit after 10s so long-lived SSE streams don't block Cloud Run SIGKILL window.
+		const forceTimer = setTimeout(() => process.exit(0), 10_000);
+		forceTimer.unref?.();
+		server.close(() => {
+			clearTimeout(forceTimer);
+			process.exit(0);
+		});
+		server.closeIdleConnections?.();
 	};
 	process.on('SIGTERM', () => shutdown('SIGTERM'));
 	process.on('SIGINT', () => shutdown('SIGINT'));

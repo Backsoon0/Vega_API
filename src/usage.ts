@@ -11,18 +11,23 @@ function isoDate(): string {
 }
 
 /**
- * Prune call_logs to the most recent `maxRows` rows (by timestamp), deleting all
- * older rows in a single statement. Used by recordUsage's probabilistic cleanup
- * and by the admin settings endpoint when the retention limit changes.
+ * Prune call_logs to the most recent `maxRows` rows using an indexed primary-key
+ * cutoff instead of `NOT IN (SELECT ... LIMIT maxRows)` full-subquery scans.
  */
 export async function pruneCallLogs(env: Env, maxRows: number): Promise<void> {
   if (!Number.isFinite(maxRows) || maxRows < 0) return;
-  await env.DB
-    .prepare(
-      `DELETE FROM call_logs WHERE id NOT IN (SELECT id FROM call_logs ORDER BY timestamp DESC LIMIT ?)`
-    )
-    .bind(maxRows)
-    .run();
+  const keep = Math.floor(maxRows);
+  if (keep === 0) {
+    await env.DB.prepare('DELETE FROM call_logs').run();
+    return;
+  }
+  const cutoff = await env.DB
+    .prepare('SELECT id FROM call_logs ORDER BY id DESC LIMIT 1 OFFSET ?')
+    .bind(keep)
+    .first<{ id: number }>();
+  if (cutoff && typeof cutoff.id === 'number') {
+    await env.DB.prepare('DELETE FROM call_logs WHERE id <= ?').bind(cutoff.id).run();
+  }
 }
 
 /**
@@ -222,44 +227,40 @@ export async function getCallLogs(
       whereClauses += ' AND success = 0';
     }
 
-    // Count total rows (for pagination page count)
-    let total = 0;
-    try {
-      const countRow = await env.DB
+    // Fetch total count and paginated rows concurrently to halve DB latency
+    const [countRow, rows] = await Promise.all([
+      env.DB
         .prepare(`SELECT COUNT(*) as cnt FROM call_logs ${whereClauses}`)
         .bind(...params)
-        .first<{ cnt: number }>();
-      total = Number(countRow?.cnt) || 0;
-    } catch {
-      // COUNT failed — total stays 0, pagination falls back to hasMore
-    }
-
-    // Fetch rows (limit+1 to detect hasMore)
-    const rows = await env.DB
-      .prepare(
-        `SELECT id, timestamp, ip, provider_id, model, prompt_tokens, completion_tokens, duration_ms, success, request_id, is_stream, extra, cache_read_input_tokens, cache_creation_input_tokens, api_key_name
-         FROM call_logs ${whereClauses}
-         ORDER BY timestamp DESC
-         LIMIT ? OFFSET ?`
-      )
-      .bind(...params, limit + 1, offset)
-      .all<{
-        id: number;
-        timestamp: string;
-        ip: string;
-        provider_id: string;
-        model: string;
-        prompt_tokens: number;
-        completion_tokens: number;
-        duration_ms: number;
-        success: number;
-        request_id: string;
-        is_stream: number;
-        extra: string;
-        cache_read_input_tokens: number;
-        cache_creation_input_tokens: number;
-        api_key_name: string;
-      }>();
+        .first<{ cnt: number }>()
+        .catch(() => null),
+      env.DB
+        .prepare(
+          `SELECT id, timestamp, ip, provider_id, model, prompt_tokens, completion_tokens, duration_ms, success, request_id, is_stream, extra, cache_read_input_tokens, cache_creation_input_tokens, api_key_name
+           FROM call_logs ${whereClauses}
+           ORDER BY timestamp DESC
+           LIMIT ? OFFSET ?`
+        )
+        .bind(...params, limit + 1, offset)
+        .all<{
+          id: number;
+          timestamp: string;
+          ip: string;
+          provider_id: string;
+          model: string;
+          prompt_tokens: number;
+          completion_tokens: number;
+          duration_ms: number;
+          success: number;
+          request_id: string;
+          is_stream: number;
+          extra: string;
+          cache_read_input_tokens: number;
+          cache_creation_input_tokens: number;
+          api_key_name: string;
+        }>(),
+    ]);
+    const total = Number(countRow?.cnt) || 0;
 
     const results = rows.results || [];
     const hasMore = results.length > limit;
@@ -483,64 +484,67 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 		const from = new Date(startMs).toISOString();
 		const hourKey = (ms: number) => new Date(ms).toISOString().slice(0, 13);
 
-		try {
-			const rows = await env.DB
+		const [seriesResult, modelResult, keyResult] = await Promise.all([
+			env.DB
 				.prepare(
 					'SELECT substr(timestamp, 1, 13) as bucket, COUNT(*) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM call_logs WHERE timestamp >= ? GROUP BY substr(timestamp, 1, 13) ORDER BY bucket',
 				)
 				.bind(from)
-				.all<{ bucket: string; calls: number; pt: number; ct: number }>();
-			const byBucket = new Map<string, { calls: number; tokens: number }>();
-			for (const r of rows.results || []) {
-				byBucket.set(String(r.bucket), {
-					calls: Number(r.calls) || 0,
-					tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
-				});
-			}
-			// Zero-fill every hour so the trend line is continuous.
-			for (let i = 0; i < n; i++) {
-				const key = hourKey(startMs + i * 3600000);
-				const v = byBucket.get(key);
-				series.push({ date: key, calls: v?.calls ?? 0, tokens: v?.tokens ?? 0 });
-			}
-		} catch (err) {
-			console.error('Usage report hourly series error:', (err as Error).message);
-		}
-
-		try {
-			const modelRows = await env.DB
+				.all<{ bucket: string; calls: number; pt: number; ct: number }>()
+				.catch((err) => {
+					console.error('Usage report hourly series error:', (err as Error).message);
+					return null;
+				}),
+			env.DB
 				.prepare(
 					'SELECT model, COUNT(*) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM call_logs WHERE timestamp >= ? GROUP BY model ORDER BY calls DESC LIMIT 12',
 				)
 				.bind(from)
-				.all<{ model: string; calls: number; pt: number; ct: number }>();
-			for (const r of modelRows.results || []) {
-				byModel.push({
-					model: r.model,
-					calls: Number(r.calls) || 0,
-					tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
-				});
-			}
-		} catch (err) {
-			console.error('Usage report hourly byModel error:', (err as Error).message);
-		}
-
-		try {
-			const keyRows = await env.DB
+				.all<{ model: string; calls: number; pt: number; ct: number }>()
+				.catch((err) => {
+					console.error('Usage report hourly byModel error:', (err as Error).message);
+					return null;
+				}),
+			env.DB
 				.prepare(
 					"SELECT api_key_name, COUNT(*) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM call_logs WHERE timestamp >= ? AND api_key_name <> '' GROUP BY api_key_name ORDER BY calls DESC LIMIT 12",
 				)
 				.bind(from)
-				.all<{ api_key_name: string; calls: number; pt: number; ct: number }>();
-			for (const r of keyRows.results || []) {
-				byKey.push({
-					keyName: r.api_key_name,
-					calls: Number(r.calls) || 0,
-					tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
-				});
-			}
-		} catch (err) {
-			console.error('Usage report hourly byKey error:', (err as Error).message);
+				.all<{ api_key_name: string; calls: number; pt: number; ct: number }>()
+				.catch((err) => {
+					console.error('Usage report hourly byKey error:', (err as Error).message);
+					return null;
+				}),
+		]);
+
+		const byBucket = new Map<string, { calls: number; tokens: number }>();
+		for (const r of seriesResult?.results || []) {
+			byBucket.set(String(r.bucket), {
+				calls: Number(r.calls) || 0,
+				tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+			});
+		}
+		// Zero-fill every hour so the trend line is continuous.
+		for (let i = 0; i < n; i++) {
+			const key = hourKey(startMs + i * 3600000);
+			const v = byBucket.get(key);
+			series.push({ date: key, calls: v?.calls ?? 0, tokens: v?.tokens ?? 0 });
+		}
+
+		for (const r of modelResult?.results || []) {
+			byModel.push({
+				model: r.model,
+				calls: Number(r.calls) || 0,
+				tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+			});
+		}
+
+		for (const r of keyResult?.results || []) {
+			byKey.push({
+				keyName: r.api_key_name,
+				calls: Number(r.calls) || 0,
+				tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+			});
 		}
 
 		return {
@@ -584,51 +588,77 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 	/** Hourly totals per UTC date — only needed to compute the legacy remainder. */
 	const hourlyByUtcDate = new Map<string, { calls: number; tokens: number }>();
 
-	try {
-		const hourRows = await env.DB
+	const from = new Date(nowMs - n * 86400000).toISOString().slice(0, 10);
+
+	// Run all 4 independent aggregation queries in parallel
+	const [hourRows, dailyRows, modelRows, keyRows] = await Promise.all([
+		env.DB
 			.prepare(
 				'SELECT bucket, calls, prompt_tokens as pt, completion_tokens as ct FROM usage_hourly WHERE bucket >= ? AND bucket <= ?',
 			)
 			.bind(utcQueryStartHour, utcEndHour)
-			.all<{ bucket: string; calls: number; pt: number; ct: number }>();
-		for (const r of hourRows.results || []) {
-			const bucket = String(r.bucket);
-			const calls = Number(r.calls) || 0;
-			const tokens = (Number(r.pt) || 0) + (Number(r.ct) || 0);
-			if (!calls && !tokens) continue;
-
-			const localKey = localDateOf(bucket);
-			const local = byLocalDate.get(localKey) || { calls: 0, tokens: 0 };
-			byLocalDate.set(localKey, { calls: local.calls + calls, tokens: local.tokens + tokens });
-
-			const utcKey = bucket.slice(0, 10);
-			const utc = hourlyByUtcDate.get(utcKey) || { calls: 0, tokens: 0 };
-			hourlyByUtcDate.set(utcKey, { calls: utc.calls + calls, tokens: utc.tokens + tokens });
-		}
-	} catch (err) {
-		console.error('Usage report hourly series error:', (err as Error).message);
-	}
-
-	try {
-		const dailyRows = await env.DB
+			.all<{ bucket: string; calls: number; pt: number; ct: number }>()
+			.catch((err) => {
+				console.error('Usage report hourly series error:', (err as Error).message);
+				return null;
+			}),
+		env.DB
 			.prepare(
 				'SELECT date, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM usage_daily WHERE date >= ? GROUP BY date ORDER BY date',
 			)
 			.bind(fromUtcDate)
-			.all<{ date: string; calls: number; pt: number; ct: number }>();
-		for (const r of dailyRows.results || []) {
-			const date = String(r.date);
-			const covered = hourlyByUtcDate.get(date);
-			// Already-counted hours are subtracted; a negative residue would mean the two
-			// aggregates disagree, so clamp at 0 rather than drawing a negative bar.
-			const calls = Math.max(0, (Number(r.calls) || 0) - (covered?.calls ?? 0));
-			const tokens = Math.max(0, (Number(r.pt) || 0) + (Number(r.ct) || 0) - (covered?.tokens ?? 0));
-			if (!calls && !tokens) continue;
-			const cur = byLocalDate.get(date) || { calls: 0, tokens: 0 };
-			byLocalDate.set(date, { calls: cur.calls + calls, tokens: cur.tokens + tokens });
-		}
-	} catch (err) {
-		console.error('Usage report series error:', (err as Error).message);
+			.all<{ date: string; calls: number; pt: number; ct: number }>()
+			.catch((err) => {
+				console.error('Usage report series error:', (err as Error).message);
+				return null;
+			}),
+		env.DB
+			.prepare(
+				'SELECT model, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM usage_daily WHERE date >= ? GROUP BY model ORDER BY calls DESC LIMIT 12',
+			)
+			.bind(from)
+			.all<{ model: string; calls: number; pt: number; ct: number }>()
+			.catch((err) => {
+				console.error('Usage report byModel error:', (err as Error).message);
+				return null;
+			}),
+		env.DB
+			.prepare(
+				'SELECT key_name, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM key_usage_daily WHERE date >= ? GROUP BY key_name ORDER BY calls DESC LIMIT 12',
+			)
+			.bind(from)
+			.all<{ key_name: string; calls: number; pt: number; ct: number }>()
+			.catch((err) => {
+				console.error('Usage report byKey error:', (err as Error).message);
+				return null;
+			}),
+	]);
+
+	for (const r of hourRows?.results || []) {
+		const bucket = String(r.bucket);
+		const calls = Number(r.calls) || 0;
+		const tokens = (Number(r.pt) || 0) + (Number(r.ct) || 0);
+		if (!calls && !tokens) continue;
+
+		const localKey = localDateOf(bucket);
+		const local = byLocalDate.get(localKey) || { calls: 0, tokens: 0 };
+		byLocalDate.set(localKey, { calls: local.calls + calls, tokens: local.tokens + tokens });
+
+		const utcKey = bucket.slice(0, 10);
+		const utc = hourlyByUtcDate.get(utcKey) || { calls: 0, tokens: 0 };
+		hourlyByUtcDate.set(utcKey, { calls: utc.calls + calls, tokens: utc.tokens + tokens });
+	}
+
+	for (const r of dailyRows?.results || []) {
+		const date = String(r.date);
+		const covered = hourlyByUtcDate.get(date);
+		// Already-counted hours are subtracted; a negative residue would mean the two
+		// aggregates disagree, so clamp at 0 rather than drawing a negative bar.
+		const calls = Math.max(0, (Number(r.calls) || 0) - (covered?.calls ?? 0));
+		const tokens = Math.max(0, (Number(r.pt) || 0) + (Number(r.ct) || 0) - (covered?.tokens ?? 0));
+		if (!calls && !tokens) continue;
+		const cur = byLocalDate.get(date) || { calls: 0, tokens: 0 };
+		byLocalDate.set(date, { calls: cur.calls + calls, tokens: cur.tokens + tokens });
 	}
 
 	// Zero-fill the n+1 local days so the trend line is continuous.
@@ -638,47 +668,20 @@ export async function getUsageReport(env: Env, options: UsageReportOptions = {})
 		series.push({ date: day, calls: v?.calls ?? 0, tokens: v?.tokens ?? 0 });
 	}
 
-	// byModel / byKey keep the UTC-date window (usage_daily stays date-granular):
-	// a call inside the rolling window can fall on the calendar day BEFORE the window
-	// start (e.g. 23:00 yesterday is within "最近 24 小时"). Start the window n full
-	// days back and include that whole first day, so days=1 covers [yesterday, today]
-	// instead of only today — fixes the "24h view empty in the morning" case.
-	const from = new Date(nowMs - n * 86400000).toISOString().slice(0, 10);
-
-	try {
-		const modelRows = await env.DB
-			.prepare(
-				'SELECT model, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM usage_daily WHERE date >= ? GROUP BY model ORDER BY calls DESC LIMIT 12',
-			)
-			.bind(from)
-			.all<{ model: string; calls: number; pt: number; ct: number }>();
-		for (const r of modelRows.results || []) {
-			byModel.push({
-				model: r.model,
-				calls: Number(r.calls) || 0,
-				tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
-			});
-		}
-	} catch (err) {
-		console.error('Usage report byModel error:', (err as Error).message);
+	for (const r of modelRows?.results || []) {
+		byModel.push({
+			model: r.model,
+			calls: Number(r.calls) || 0,
+			tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+		});
 	}
 
-	try {
-		const keyRows = await env.DB
-			.prepare(
-				'SELECT key_name, SUM(calls) as calls, SUM(prompt_tokens) as pt, SUM(completion_tokens) as ct FROM key_usage_daily WHERE date >= ? GROUP BY key_name ORDER BY calls DESC LIMIT 12',
-			)
-			.bind(from)
-			.all<{ key_name: string; calls: number; pt: number; ct: number }>();
-		for (const r of keyRows.results || []) {
-			byKey.push({
-				keyName: r.key_name,
-				calls: Number(r.calls) || 0,
-				tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
-			});
-		}
-	} catch (err) {
-		console.error('Usage report byKey error:', (err as Error).message);
+	for (const r of keyRows?.results || []) {
+		byKey.push({
+			keyName: r.key_name,
+			calls: Number(r.calls) || 0,
+			tokens: (Number(r.pt) || 0) + (Number(r.ct) || 0),
+		});
 	}
 
 	return { granularity: 'day', hours: null, days: n, tzOffsetMinutes, series, byModel, byKey };
@@ -772,8 +775,9 @@ export function extractCacheTokens(providerMetadata: Record<string, Record<strin
 		}
 	}
 
-	// Google: may appear as metadata.google.usageMetadata.{cachedContentTokenCount, ...}
-	const google = providerMetadata.google;
+	// Google AI Studio & Vertex AI: `@ai-sdk/google` with `name: 'google.vertex.ai'`
+	// exposes metadata under `vertex` / `googleVertex`, while AI Studio uses `google`.
+	const google = providerMetadata.google || providerMetadata.vertex || providerMetadata.googleVertex;
 	if (google?.usageMetadata && typeof google.usageMetadata === 'object') {
 		const um = google.usageMetadata as Record<string, number>;
 		if (um.cachedContentTokenCount) {

@@ -86,6 +86,8 @@ async function deleteConfig(env: Env, key: string): Promise<void> {
 }
 
 // ---- Config version (for cache invalidation) ----
+// Deliberately uncached across requests so cross-isolate invalidation stays immediate;
+// callers within a single request pass `knownVersion` to avoid redundant reads.
 
 export async function getConfigVersion(env: Env): Promise<number> {
   const raw = await getConfig(env, 'config_version');

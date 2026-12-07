@@ -29,6 +29,7 @@ export async function fetchModelList(
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(10_000),
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');

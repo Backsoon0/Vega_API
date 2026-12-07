@@ -53,6 +53,11 @@ async function getSigningKey(privateKey: string): Promise<CryptoKey> {
 	);
 }
 
+async function sha256Hex(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+	return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 // ---- Access token (JWT service account → OAuth access token) ----
 
 export async function getVertexAccessToken(config: Record<string, string>): Promise<string> {
@@ -61,9 +66,10 @@ export async function getVertexAccessToken(config: Record<string, string>): Prom
 	if (!serviceAccountEmail) throw new Error('Vertex AI: Missing serviceAccountEmail');
 	if (!privateKey) throw new Error('Vertex AI: Missing privateKey');
 
-	// Cache key includes a fingerprint of the private key so a rotated key
-	// (same service account email) does not reuse the old token until expiry.
-	const cacheKey = `${serviceAccountEmail}:${normalizePem(privateKey).slice(-64)}`;
+	// Cache key uses a SHA-256 hash of the normalized private key so rotated keys
+	// never collide and raw key material is never kept in map keys.
+	const keyHash = await sha256Hex(normalizePem(privateKey));
+	const cacheKey = `${serviceAccountEmail}:${keyHash}`;
 
 	// Periodic eviction of expired entries
 	if (Math.random() < 0.05) {
@@ -105,14 +111,32 @@ export async function getVertexAccessToken(config: Record<string, string>): Prom
 			}),
 			signal: AbortSignal.timeout(30_000),
 		});
-		const data = (await tokenResp.json()) as Record<string, unknown>;
-		if (!tokenResp.ok)
-			throw new Error(`Vertex AI token exchange failed (${tokenResp.status}): ${JSON.stringify(data)}`);
+		const rawText = await tokenResp.text();
+		let data: Record<string, unknown> = {};
+		try {
+			const parsed = JSON.parse(rawText);
+			if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+				data = parsed as Record<string, unknown>;
+			}
+		} catch {
+			// non-JSON response (e.g. HTML error page from proxy/Google)
+		}
+		if (!tokenResp.ok) {
+			const detail = Object.keys(data).length > 0 ? JSON.stringify(data) : rawText.slice(0, 300);
+			throw new Error(`Vertex AI token exchange failed (${tokenResp.status}): ${detail}`);
+		}
+		const accessToken = typeof data.access_token === 'string' ? data.access_token.trim() : '';
+		if (!accessToken) {
+			throw new Error('Vertex AI token exchange succeeded without access_token');
+		}
+		const expiresIn = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
+			? data.expires_in
+			: 3600;
 		tokenCache.set(cacheKey, {
-			token: data.access_token as string,
-			exp: now + ((data.expires_in as number) || 3600),
+			token: accessToken,
+			exp: now + expiresIn,
 		});
-		return data.access_token as string;
+		return accessToken;
 	})().finally(() => {
 		tokenPromises.delete(cacheKey);
 	});

@@ -13,7 +13,7 @@ import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel } from '../../router.js';
 import { createModelFromProvider } from '../../ai-providers.js';
 import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
-import { recordUsage, extractCacheTokens } from '../../usage.js';
+import { recordUsage, extractCacheTokens, extractOpenAICacheTokens } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
 import { isProviderAllowed, recordFailure as recordCBFailure, recordSuccess as recordCBSuccess } from '../../circuit-breaker.js';
@@ -119,12 +119,14 @@ function geminiToOpenAI(body: Record<string, unknown>): Record<string, unknown> 
 
 	// Match functionResponse → functionCall by name (Gemini has no call ids).
 	let callSeq = 0;
-	const pendingByName = new Map<string, string>();
+	const pendingByName = new Map<string, string[]>();
 
 	for (const c of (body.contents as Array<Record<string, unknown>>) || []) {
 		const role = c.role === 'model' ? 'assistant' : String(c.role || 'user');
 		const parts = (c.parts as Array<Record<string, unknown>>) || [];
 		const textParts: string[] = [];
+		const multimodalParts: Array<Record<string, unknown>> = [];
+		let hasMedia = false;
 		const toolCalls: Array<Record<string, unknown>> = [];
 		const toolResults: Array<Record<string, unknown>> = [];
 		for (const p of parts as Array<any>) {
@@ -132,7 +134,9 @@ function geminiToOpenAI(body: Record<string, unknown>): Record<string, unknown> 
 			if (p.functionCall) {
 				const id = `call_${++callSeq}`;
 				const name = p.functionCall.name;
-				pendingByName.set(name, id);
+				const q = pendingByName.get(name) || [];
+				q.push(id);
+				pendingByName.set(name, q);
 				toolCalls.push({
 					id,
 					type: 'function',
@@ -140,19 +144,29 @@ function geminiToOpenAI(body: Record<string, unknown>): Record<string, unknown> 
 				});
 			} else if (p.functionResponse) {
 				const name = p.functionResponse.name;
-				const id = pendingByName.get(name) || `call_${++callSeq}`;
+				const q = pendingByName.get(name);
+				const id = (q && q.length ? q.shift() : undefined) || `call_${++callSeq}`;
 				const resp = p.functionResponse.response;
 				toolResults.push({
 					role: 'tool',
 					tool_call_id: id,
 					content: typeof resp === 'string' ? resp : JSON.stringify(resp ?? {}),
 				});
+			} else if (p.inlineData?.data) {
+				hasMedia = true;
+				const mime = p.inlineData.mimeType || 'image/png';
+				multimodalParts.push({
+					type: 'image_url',
+					image_url: { url: `data:${mime};base64,${p.inlineData.data}` },
+				});
 			} else if (typeof p.text === 'string' && p.text.length > 0) {
 				textParts.push(p.text);
+				multimodalParts.push({ type: 'text', text: p.text });
 			}
 		}
-		if (textParts.length > 0 || toolCalls.length > 0) {
-			const msg: Record<string, unknown> = { role, content: textParts.join('\n') || null };
+		if (hasMedia || textParts.length > 0 || toolCalls.length > 0) {
+			const content = hasMedia ? multimodalParts : (textParts.join('\n') || null);
+			const msg: Record<string, unknown> = { role, content };
 			if (toolCalls.length > 0) msg.tool_calls = toolCalls;
 			messages.push(msg);
 		}
@@ -169,6 +183,25 @@ function geminiToOpenAI(body: Record<string, unknown>): Record<string, unknown> 
 	};
 	if (gc?.thinkingConfig && typeof gc.thinkingConfig === 'object') {
 		openaiReq.thinking_config = gc.thinkingConfig;
+	}
+	// Forward native Gemini functionDeclarations → OpenAI tools
+	if (Array.isArray(body.tools)) {
+		const openaiTools: Array<Record<string, unknown>> = [];
+		for (const block of body.tools as Array<any>) {
+			for (const fd of (block?.functionDeclarations as Array<any>) || []) {
+				if (fd?.name) {
+					openaiTools.push({
+						type: 'function',
+						function: {
+							name: fd.name,
+							description: fd.description,
+							parameters: fd.parameters || { type: 'object', properties: {} },
+						},
+					});
+				}
+			}
+		}
+		if (openaiTools.length > 0) openaiReq.tools = openaiTools;
 	}
 	return openaiReq;
 }
@@ -246,8 +279,17 @@ function geminiToAISDK(body: Record<string, unknown>): {
 			const resultParts: any[] = [];
 			for (const p of parts) {
 				const fr = p.functionResponse as any;
+				const inlineData = p.inlineData as any;
 				if (fr && fr.name) resultParts.push(toolResult(fr));
-				else if (typeof p.text === 'string' && p.text.length > 0) textParts.push({ type: 'text', text: p.text });
+				else if (inlineData?.data) {
+					textParts.push({
+						type: 'file',
+						data: inlineData.data,
+						mediaType: inlineData.mimeType || 'image/png',
+					});
+				} else if (typeof p.text === 'string' && p.text.length > 0) {
+					textParts.push({ type: 'text', text: p.text });
+				}
 			}
 			if (textParts.length > 0) messages.push({ role: 'user', content: textParts });
 			if (resultParts.length > 0) messages.push({ role: 'tool', content: resultParts });
@@ -310,8 +352,7 @@ function mapFinishReason(reason: string): string {
 }
 
 /**
- * Gemini streaming response helper: builds a GenerateContentResponse chunk.
- * Content is cumulative — Google's standard streaming accumulates text.
+ * Gemini streaming response helper: builds an incremental GenerateContentResponse chunk.
  */
 function buildGeminiChunk(text: string, finishReason?: string, usage?: { inputTokens: number; outputTokens: number; totalTokens: number }): object {
 	const candidate: Record<string, unknown> = {
@@ -406,7 +447,7 @@ async function handleGeminiDirectStream(
 	}
 
 	// Prefetch first SSE data line to detect immediate stream errors (rate limits, quota).
-	// If the first chunk is an error, we throw so the failover loop can try the next provider.
+	// Drains all complete lines per chunk so leading comments never stall prefetch.
 	const reader = upstreamResponse.body!.getReader();
 	const decoder = new TextDecoder();
 	let prefetchBuf = '';
@@ -414,50 +455,44 @@ async function handleGeminiDirectStream(
 	let firstDataLine: string | null = null;
 
 	try {
-		while (true) {
+		prefetchLoop: while (true) {
 			const { done, value } = await readWithIdleTimeout(reader, timeouts.connectTimeoutMs, 'first_chunk');
-			if (done) break;
-			prefetchBuf += decoder.decode(value, { stream: true });
-
-			const nlIdx = prefetchBuf.indexOf('\n');
-			if (nlIdx < 0) continue;
-
-			const line = prefetchBuf.slice(0, nlIdx);
-			prefetchBuf = prefetchBuf.slice(nlIdx + 1);
-
-			if (line.length === 0 || !line.startsWith('data:')) continue;
-
-			firstDataLine = line;
-			const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-			if (json !== '[DONE]') {
-				try {
-					const parsed = JSON.parse(json);
-					if (parsed?.error) {
-						prefetchError = parsed.error.message || JSON.stringify(parsed.error);
-					}
-				} catch { /* not valid JSON */ }
+			if (done) {
+				prefetchBuf += decoder.decode();
+			} else {
+				prefetchBuf += decoder.decode(value, { stream: true });
 			}
-			break;
+
+			let pos = 0;
+			let nlIdx: number;
+			while ((nlIdx = prefetchBuf.indexOf('\n', pos)) >= 0) {
+				const line = prefetchBuf.slice(pos, nlIdx);
+				pos = nlIdx + 1;
+				if (line.length === 0 || !line.startsWith('data:')) continue;
+				firstDataLine = line;
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json !== '[DONE]') {
+					try {
+						const parsed = JSON.parse(json);
+						if (parsed?.error) {
+							prefetchError = parsed.error.message || JSON.stringify(parsed.error);
+						}
+					} catch { /* not valid JSON */ }
+				}
+				prefetchBuf = prefetchBuf.slice(pos);
+				break prefetchLoop;
+			}
+			if (pos > 0) prefetchBuf = prefetchBuf.slice(pos);
+			if (done) break;
 		}
 	} catch (err) {
 		reader.releaseLock();
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: (err instanceof Error ? err.message : String(err)).slice(0, 300) },
-				0, 0, clientKeyName));
-		}
 		throw err;
 	}
 
 	if (prefetchError) {
+		await reader.cancel().catch(() => {});
 		reader.releaseLock();
-		if (execCtx && isLastAttempt) {
-			execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
-				{ prompt: 0, completion: 0 }, false, Date.now() - startMs, requestId, true,
-				{ errorType: 'stream_error', errorMessage: prefetchError.slice(0, 300) },
-				0, 0, clientKeyName));
-		}
 		throw new Error(`Upstream stream error: ${prefetchError}`);
 	}
 
@@ -470,22 +505,38 @@ async function handleGeminiDirectStream(
 	const sseSfx = altSse ? '\n\n' : '\n';
 	const tagParser = isGoogleCompat ? new ThoughtTagStreamParser() : null;
 
+	let streamCancelled = false;
+	let activeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
 	const stream = new ReadableStream({
 		async start(controller) {
-			let fullText = '';
 			let streamError = false;
 			let streamErrorMsg = '';
 			let lastInputTokens = 0;
 			let lastOutputTokens = 0;
-			// Gemini-format clients read usageMetadata from the final chunk carrying
-			// finishReason. OpenAI-compatible providers following the include_usage
-			// convention (Aliyun MaaS/DashScope, OpenAI) send usage in a SEPARATE chunk
-			// AFTER finish_reason — so a finish chunk without usage is HELD until the
-			// usage chunk arrives or the stream ends, otherwise usageMetadata is 0.
+			let lastCacheRead = 0;
+			let lastCacheCreation = 0;
 			let pendingFinishReason: string | null = null;
+			// Accumulate streaming OpenAI tool_call fragments by index before emitting complete Gemini functionCall parts
+			const toolCallAcc = new Map<number, { name: string; args: string }>();
+
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (streamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					streamCancelled = true;
+				}
+			};
+			const safeClose = () => {
+				if (streamCancelled) return;
+				try {
+					controller.close();
+				} catch { /* already closed */ }
+			};
 			const emitThoughtPart = (thoughtText: string) => {
 				if (!thoughtText) return;
-				controller.enqueue(encoder.encode(ssePfx + JSON.stringify({
+				safeEnqueue(encoder.encode(ssePfx + JSON.stringify({
 					candidates: [{ content: { role: 'model', parts: [{ text: thoughtText, thought: true }] }, index: 0, safetyRatings: [] }],
 				}) + sseSfx));
 			};
@@ -494,26 +545,117 @@ async function handleGeminiDirectStream(
 				const tail = tagParser.flush();
 				if (tail.reasoning) emitThoughtPart(tail.reasoning);
 				if (tail.content) {
-					fullText += tail.content;
-					controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText)) + sseSfx));
+					safeEnqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(tail.content)) + sseSfx));
+				}
+			};
+			const flushToolCalls = () => {
+				if (toolCallAcc.size === 0) return;
+				const fnParts: Array<Record<string, unknown>> = [];
+				for (const [, tc] of toolCallAcc) {
+					if (tc.name) {
+						fnParts.push({ functionCall: { name: tc.name, args: parseFunctionArgs(tc.args || '{}') } });
+					}
+				}
+				toolCallAcc.clear();
+				if (fnParts.length > 0) {
+					safeEnqueue(encoder.encode(ssePfx + JSON.stringify({
+						candidates: [{ content: { role: 'model', parts: fnParts }, index: 0, safetyRatings: [] }],
+					}) + sseSfx));
 				}
 			};
 			const emitPendingFinish = () => {
 				flushTagParser();
-				controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText, pendingFinishReason!, {
+				flushToolCalls();
+				safeEnqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk('', pendingFinishReason!, {
 					inputTokens: lastInputTokens, outputTokens: lastOutputTokens,
 					totalTokens: lastInputTokens + lastOutputTokens,
 				})) + sseSfx));
 				pendingFinishReason = null;
 			};
 
+			const processLine = (line: string) => {
+				if (streamCancelled || !line.startsWith('data:')) return;
+				const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
+				if (json === '[DONE]') return;
+
+				try {
+					const parsed = JSON.parse(json);
+					const choice = parsed?.choices?.[0];
+					const delta = choice?.delta;
+					const usage = parsed?.usage;
+
+					// Error chunk from upstream
+					if (parsed?.error) {
+						streamError = true;
+						streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
+						if (pendingFinishReason !== null) emitPendingFinish();
+						safeEnqueue(encoder.encode(ssePfx + JSON.stringify({ error: { message: streamErrorMsg, code: 429 } }) + sseSfx));
+						return;
+					}
+
+					// Capture usage and cache tokens whenever present
+					if (usage && typeof usage === 'object') {
+						lastInputTokens = usage.prompt_tokens || 0;
+						lastOutputTokens = usage.completion_tokens || 0;
+						const cache = extractOpenAICacheTokens(usage);
+						if (cache.cacheReadInputTokens > 0) lastCacheRead = cache.cacheReadInputTokens;
+						if (cache.cacheCreationInputTokens > 0) lastCacheCreation = cache.cacheCreationInputTokens;
+					}
+
+					const isUsageOnly = !!(usage && typeof usage === 'object' && (!parsed?.choices || parsed.choices.length === 0));
+					if (isUsageOnly) {
+						if (pendingFinishReason !== null) emitPendingFinish();
+						return;
+					}
+
+					// Flush a held finish chunk before any non-usage event
+					if (pendingFinishReason !== null) {
+						emitPendingFinish();
+					}
+
+					// Process delta content/reasoning/tool_calls BEFORE finish_reason so
+					// trailing tokens co-located on the finish chunk are never dropped.
+					if (delta && typeof delta === 'object') {
+						const norm = normalizeStreamDeltaReasoning(delta, tagParser);
+						if (norm.reasoning) emitThoughtPart(norm.reasoning);
+						if (norm.content) {
+							// Incremental delta chunk (O(N) native Gemini streaming protocol)
+							safeEnqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(norm.content)) + sseSfx));
+						}
+					}
+
+					if (Array.isArray(delta?.tool_calls)) {
+						for (const tc of delta.tool_calls) {
+							const idx = typeof tc.index === 'number' ? tc.index : 0;
+							let acc = toolCallAcc.get(idx);
+							if (!acc) {
+								acc = { name: '', args: '' };
+								toolCallAcc.set(idx, acc);
+							}
+							const fc = tc.function || tc;
+							if (fc?.name) acc.name = fc.name;
+							if (typeof fc?.arguments === 'string') acc.args += fc.arguments;
+						}
+					}
+
+					if (choice?.finish_reason && choice.finish_reason !== 'null' && choice.finish_reason !== null) {
+						const fr = choice.finish_reason;
+						const finishReason = fr === 'stop' ? 'STOP' : fr === 'length' ? 'MAX_TOKENS'
+							: fr === 'tool_calls' ? 'STOP' : fr === 'content_filter' ? 'SAFETY' : 'STOP';
+						pendingFinishReason = finishReason;
+						if (usage && typeof usage === 'object') emitPendingFinish();
+					}
+				} catch { /* skip malformed line */ }
+			};
+
 			// SSE heartbeat: send comment every 15s to keep connection alive.
 			// Only in SSE mode — a bare comment line would corrupt NDJSON output.
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			activeHeartbeatTimer = setInterval(() => {
+				if (streamCancelled) return;
 				if (altSse && Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
@@ -522,7 +664,7 @@ async function handleGeminiDirectStream(
 			let firstDrain = true;
 
 			try {
-				while (true) {
+				while (!streamCancelled) {
 					if (firstDrain) {
 						firstDrain = false;
 					} else {
@@ -532,103 +674,58 @@ async function handleGeminiDirectStream(
 						buf += decoder.decode(value, { stream: true });
 					}
 
+					let pos = 0;
 					let nl: number;
-					while ((nl = buf.indexOf('\n')) >= 0) {
-						const line = buf.slice(0, nl);
-						buf = buf.slice(nl + 1);
-
-						if (!line.startsWith('data:')) continue;
-						const json = line.slice(line.startsWith('data: ') ? 6 : 5).trim();
-						if (json === '[DONE]') continue;
-
-					try {
-						const parsed = JSON.parse(json);
-						const choice = parsed?.choices?.[0];
-						const delta = choice?.delta;
-						const usage = parsed?.usage;
-
-					// Error chunk from upstream (e.g., rate limit, quota exhausted)
-					if (parsed?.error) {
-						streamError = true;
-						streamErrorMsg = parsed.error.message || JSON.stringify(parsed.error);
-						if (pendingFinishReason !== null) emitPendingFinish();
-						controller.enqueue(encoder.encode(ssePfx + JSON.stringify({ error: { message: streamErrorMsg, code: 429 } }) + sseSfx));
-						continue;
+					while (!streamCancelled && (nl = buf.indexOf('\n', pos)) >= 0) {
+						const line = buf.slice(pos, nl);
+						pos = nl + 1;
+						processLine(line);
 					}
-
-					// Usage-only chunk (choices empty, usage present — captures token counts)
-					if (parsed?.usage && (!parsed?.choices || parsed.choices.length === 0)) {
-						lastInputTokens = parsed.usage.prompt_tokens || 0;
-						lastOutputTokens = parsed.usage.completion_tokens || 0;
-						// Trailing usage chunk after a held finish chunk: emit the finish
-						// chunk now so its usageMetadata carries the real counts.
-						if (pendingFinishReason !== null) emitPendingFinish();
-					}
-
-					// Flush a held finish chunk before any other event (usage-only
-					// chunks merge their counts into the held chunk instead).
-					if (pendingFinishReason !== null && !(parsed?.usage && (!parsed?.choices || parsed.choices.length === 0))) {
-						emitPendingFinish();
-					}
-
-					if (choice?.finish_reason && choice.finish_reason !== 'null' && choice.finish_reason !== null) {
-							if (usage) { lastInputTokens = usage.prompt_tokens || 0; lastOutputTokens = usage.completion_tokens || 0; }
-							const fr = choice.finish_reason;
-							const finishReason = fr === 'stop' ? 'STOP' : fr === 'length' ? 'MAX_TOKENS'
-								: fr === 'tool_calls' ? 'STOP' : fr === 'content_filter' ? 'SAFETY' : 'STOP';
-							pendingFinishReason = finishReason;
-							// Emit immediately when usage rides on the finish chunk itself
-							// (DeepSeek etc.); otherwise hold for a possible trailing
-							// usage-only chunk (OpenAI/Aliyun include_usage order).
-							if (usage) emitPendingFinish();
-							continue;
-						}
-
-							if (delta && typeof delta === 'object') {
-								const norm = normalizeStreamDeltaReasoning(delta, tagParser);
-								// Surface thoughts as native Gemini `{ text, thought: true }` parts
-								// without merging them into visible `fullText`.
-								if (norm.reasoning) emitThoughtPart(norm.reasoning);
-								if (norm.content) {
-									fullText += norm.content;
-									controller.enqueue(encoder.encode(ssePfx + JSON.stringify(buildGeminiChunk(fullText)) + sseSfx));
-								}
-							}
-
-							if (delta?.tool_calls?.length) {
-								for (const tc of delta.tool_calls) {
-									const fc = tc.function || tc;
-									controller.enqueue(encoder.encode(ssePfx + JSON.stringify({
-										candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: fc.name, args: parseFunctionArgs(fc.arguments) } }] }, index: 0, safetyRatings: [] }],
-									}) + sseSfx));
-								}
-							}
-						} catch { /* skip */ }
-					}
+					if (pos > 0) buf = buf.slice(pos);
 				}
-				// Stream ended: flush any buffered thoughts/text and any held finish chunk.
-				if (!streamError) {
+
+				if (!streamCancelled) {
+					buf += decoder.decode();
+					const tailLine = buf.trim();
+					if (tailLine) processLine(tailLine);
+				}
+
+				// Stream ended: flush any buffered thoughts/text/tool calls and any held finish chunk.
+				if (!streamCancelled && !streamError) {
 					flushTagParser();
+					flushToolCalls();
 					if (pendingFinishReason !== null) emitPendingFinish();
 				}
 			} catch (err) {
-				streamError = true;
-				streamErrorMsg = err instanceof Error ? err.message : String(err);
-				controller.enqueue(encoder.encode(ssePfx + JSON.stringify({ error: { message: streamErrorMsg, code: 500 } }) + sseSfx));
+				if (!streamCancelled) {
+					streamError = true;
+					streamErrorMsg = err instanceof Error ? err.message : String(err);
+					safeEnqueue(encoder.encode(ssePfx + JSON.stringify({ error: { message: streamErrorMsg, code: 500 } }) + sseSfx));
+				}
 			} finally {
-				clearInterval(heartbeatTimer);
-				reader.releaseLock();
+				if (activeHeartbeatTimer) {
+					clearInterval(activeHeartbeatTimer);
+					activeHeartbeatTimer = null;
+				}
+				try { reader.releaseLock(); } catch { /* already released */ }
 				if (execCtx) {
 					const errType = isTimeoutError(new Error(streamErrorMsg)) ? 'timeout_error' : 'stream_error';
 					execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 						{ prompt: lastInputTokens, completion: lastOutputTokens }, !streamError, Date.now() - startMs, requestId, true,
 						streamError ? { errorType: errType, errorMessage: streamErrorMsg.slice(0, 300) } : {},
-						0, 0, clientKeyName));
+						lastCacheRead, lastCacheCreation, clientKeyName));
 				}
-				// Circuit breaker: only count as success when the stream completed cleanly.
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
+				if (!streamError && !streamCancelled) recordCBSuccess(provider.provider.id);
+				safeClose();
 			}
+		},
+		cancel() {
+			streamCancelled = true;
+			if (activeHeartbeatTimer) {
+				clearInterval(activeHeartbeatTimer);
+				activeHeartbeatTimer = null;
+			}
+			void reader.cancel().catch(() => {});
 		},
 	});
 
@@ -708,9 +805,10 @@ async function handleGeminiDirectNonStream(
 	const msg = choice?.message || {};
 	const usage = data.usage || {};
 
+	const cache = extractOpenAICacheTokens(usage);
 	if (execCtx) execCtx.waitUntil(recordUsage(env, provider.provider.id, rawModelId, ip,
 		{ prompt: usage.prompt_tokens || 0, completion: usage.completion_tokens || 0 },
-		true, Date.now() - startMs, requestId, false, {}, 0, 0, clientKeyName));
+		true, Date.now() - startMs, requestId, false, {}, cache.cacheReadInputTokens, cache.cacheCreationInputTokens, clientKeyName));
 
 	const fr = choice?.finish_reason || 'stop';
 	const finishReason = fr === 'stop' ? 'STOP' : fr === 'length' ? 'MAX_TOKENS'
@@ -827,13 +925,14 @@ async function handleGeminiStream(
 	};
 
 	const encoder = new TextEncoder();
-	let fullText = '';
 	let streamError = false;
 	let streamErrorMsg = '';
 	let lastInputTokens = 0;
 	let lastOutputTokens = 0;
+	let aiStreamCancelled = false;
+	let aiHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-	// Pre-compute Gemini chunk JSON frame parts (text prefix/suffix are constant)
+	// Pre-compute Gemini chunk JSON frame parts (incremental text deltas — O(N))
 	const geminiTextPfx = `{"candidates":[{"content":{"role":"model","parts":[{"text":"`;
 	const geminiTextSfx = `"}]},"index":0,"safetyRatings":[]}]}`;
 	const ssePfx = altSse ? 'data: ' : '';
@@ -841,31 +940,42 @@ async function handleGeminiStream(
 
 	const stream = new ReadableStream({
 		async start(controller) {
+			const safeEnqueue = (chunk: Uint8Array) => {
+				if (aiStreamCancelled) return;
+				try {
+					controller.enqueue(chunk);
+				} catch {
+					aiStreamCancelled = true;
+				}
+			};
 			// SSE heartbeat: send comment every 15s to keep connection alive.
 			// Only in SSE mode — a bare comment line would corrupt NDJSON output.
 			const HEARTBEAT_MS = 15_000;
 			let lastActivity = Date.now();
-			const heartbeatTimer = setInterval(() => {
+			aiHeartbeatTimer = setInterval(() => {
+				if (aiStreamCancelled) return;
 				if (altSse && Date.now() - lastActivity >= HEARTBEAT_MS) {
-					controller.enqueue(encoder.encode(': heartbeat\n\n'));
+					safeEnqueue(encoder.encode(': heartbeat\n\n'));
 					lastActivity = Date.now();
 				}
 			}, HEARTBEAT_MS);
 
 			try {
 				for await (const part of parts) {
+					if (aiStreamCancelled) break;
 					lastActivity = Date.now();
 					switch (part.type) {
 					case 'text-delta':
-						fullText += part.text;
-						controller.enqueue(
-							encoder.encode(ssePfx + geminiTextPfx + escJson(fullText) + geminiTextSfx + sseSfx),
-						);
+						if (part.text) {
+							safeEnqueue(
+								encoder.encode(ssePfx + geminiTextPfx + escJson(part.text) + geminiTextSfx + sseSfx),
+							);
+						}
 						break;
 
 					case 'reasoning-delta':
 						if (part.text) {
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(ssePfx + JSON.stringify({
 									candidates: [{
 										content: { role: 'model', parts: [{ text: part.text, thought: true }] },
@@ -882,13 +992,13 @@ async function handleGeminiStream(
 							lastInputTokens = part.totalUsage?.inputTokens || 0;
 							lastOutputTokens = part.totalUsage?.outputTokens || 0;
 							const chunk = JSON.stringify(
-								buildGeminiChunk(fullText, finishReason, {
+								buildGeminiChunk('', finishReason, {
 									inputTokens: lastInputTokens,
 									outputTokens: lastOutputTokens,
 									totalTokens: part.totalUsage?.totalTokens || 0,
 								}),
 							);
-							controller.enqueue(
+							safeEnqueue(
 								encoder.encode(altSse ? `data: ${chunk}\n\n` : `${chunk}\n`),
 							);
 							break;
@@ -902,11 +1012,11 @@ async function handleGeminiStream(
 								? part.error
 								: JSON.stringify(part.error);
 						const chunk = JSON.stringify({ error: { message: streamErrorMsg, code: 500 } });
-							controller.enqueue(
-								encoder.encode(altSse ? `data: ${chunk}\n\n` : `${chunk}\n`),
-							);
-							break;
-						}
+						safeEnqueue(
+							encoder.encode(altSse ? `data: ${chunk}\n\n` : `${chunk}\n`),
+						);
+						break;
+					}
 
 					case 'tool-call': {
 						const toolResp: Record<string, unknown> = {
@@ -920,7 +1030,7 @@ async function handleGeminiStream(
 							}],
 						};
 						const toolChunk = JSON.stringify(toolResp);
-						controller.enqueue(
+						safeEnqueue(
 							encoder.encode(altSse ? `data: ${toolChunk}\n\n` : `${toolChunk}\n`),
 						);
 						break;
@@ -952,32 +1062,46 @@ async function handleGeminiStream(
 				);
 			}
 		} catch (err) {
-			streamError = true;
-			const errMsg = err instanceof Error
-				? err.message
-				: typeof err === 'string'
-					? err
-					: JSON.stringify(err);
-			if (execCtx) {
-				execCtx.waitUntil(
-					recordUsage(env, provider.provider.id, rawModelId, ip,
-						{ prompt: 0, completion: 0 }, false,
-						Date.now() - startMs, requestId, true,
-						{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
-						0, 0, clientKeyName,
-					),
-				);
-			}
-			const chunk = JSON.stringify({ error: { message: errMsg, code: 500 } });
-				controller.enqueue(
+			if (!aiStreamCancelled) {
+				streamError = true;
+				const errMsg = err instanceof Error
+					? err.message
+					: typeof err === 'string'
+						? err
+						: JSON.stringify(err);
+				if (execCtx) {
+					execCtx.waitUntil(
+						recordUsage(env, provider.provider.id, rawModelId, ip,
+							{ prompt: 0, completion: 0 }, false,
+							Date.now() - startMs, requestId, true,
+							{ errorType: 'stream_error', errorMessage: errMsg.slice(0, 300) },
+							0, 0, clientKeyName,
+						),
+					);
+				}
+				const chunk = JSON.stringify({ error: { message: errMsg, code: 500 } });
+				safeEnqueue(
 					encoder.encode(altSse ? `data: ${chunk}\n\n` : `${chunk}\n`),
 				);
-			} finally {
-				clearInterval(heartbeatTimer);
-				// Circuit breaker: only count as success when the stream completed cleanly.
-				if (!streamError) recordCBSuccess(provider.provider.id);
-				controller.close();
 			}
+		} finally {
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			if (!streamError && !aiStreamCancelled) recordCBSuccess(provider.provider.id);
+			if (!aiStreamCancelled) {
+				try { controller.close(); } catch { /* already closed */ }
+			}
+		}
+		},
+		cancel() {
+			aiStreamCancelled = true;
+			if (aiHeartbeatTimer) {
+				clearInterval(aiHeartbeatTimer);
+				aiHeartbeatTimer = null;
+			}
+			void streamIterator.return?.().catch(() => {});
 		},
 	});
 

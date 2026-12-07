@@ -25,6 +25,7 @@ export async function fetchModelList(
 	const openaiUrl = `${UPSTREAM_BASE}/models`;
 	let resp = await fetch(openaiUrl, {
 		headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+		signal: AbortSignal.timeout(10_000),
 	});
 
 	if (resp.ok) {
@@ -52,6 +53,7 @@ export async function fetchModelList(
 	const nativeUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
 	resp = await fetch(nativeUrl, {
 		headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+		signal: AbortSignal.timeout(10_000),
 	});
 
 	if (!resp.ok) {
