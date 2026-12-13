@@ -37,6 +37,7 @@
   let vSaEmail = $state("");
   let vPrivateKey = $state("");
   let vApiKey = $state("");
+  let vFlexMode = $state(false);
 
   // API Key fields (AI Studio / OpenAI / Anthropic)
   let fApiKey = $state("");
@@ -79,6 +80,8 @@
     // Prefill openai baseUrl (or clear when switching to a non-custom template);
     // always clear secret fields so the user enters their own.
     oBaseUrl = t.type === "openai" ? (t.config.baseUrl || "") : "";
+    vLocation = t.type === "vertex_ai" ? (t.config.location || "global") : "global";
+    vFlexMode = t.type === "vertex_ai" && t.config.serviceTier === "flex";
     fApiKey = "";
     vApiKey = "";
     vPrivateKey = "";
@@ -98,6 +101,7 @@
         vSaEmail = cfg.serviceAccountEmail || "";
         vPrivateKey = "";
         vApiKey = "";
+        vFlexMode = cfg.serviceTier === "flex";
         if (cfg.apiKey) {
           vAuthMode = "api_key";
         } else {
@@ -124,6 +128,7 @@
     vSaEmail = "";
     vPrivateKey = "";
     vApiKey = "";
+    vFlexMode = false;
     fApiKey = "";
     oBaseUrl = "";
     selectedTemplate = "";
@@ -137,6 +142,7 @@
       const cfg: Record<string, string> = {
         projectId: vProjectId.trim(),
         location: vLocation.trim() || "global",
+        serviceTier: vFlexMode ? "flex" : "",
       };
       if (vAuthMode === "api_key") {
         cfg.apiKey = vApiKey.trim();
@@ -349,6 +355,38 @@
           </p>
         </div>
       {/if}
+
+      <!-- ═══ Flex PayGo (慢速低价 API) ═══ -->
+      <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--b-def)">
+        <button
+          type="button"
+          style="display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;background:var(--surface);border:1px solid {vFlexMode ? 'rgba(129,140,248,.4)' : 'var(--b-def)'};border-radius:12px;padding:10px 14px;color:inherit;font:inherit;text-align:left;transition:border-color 150ms"
+          onclick={() => (vFlexMode = !vFlexMode)}
+          role="switch"
+          aria-checked={vFlexMode}
+        >
+          <div style="display:flex;flex-direction:column;gap:2px;min-width:0">
+            <span style="font-size:12.5px;font-weight:600;color:var(--fg)">慢速低价模式 (Flex PayGo)</span>
+            <span style="font-size:11px;color:var(--muted);line-height:1.4">
+              通过 Vertex AI Flex 队列请求，可降低约 50% 费用，但延迟更高且更容易限流（默认关闭）
+            </span>
+          </div>
+          <span class="switch {vFlexMode ? 'on' : ''}" style="flex-shrink:0"></span>
+        </button>
+        {#if vFlexMode && vLocation.trim() && vLocation.trim() !== "global"}
+          <p style="font-size:11px;color:var(--warning);display:flex;align-items:center;gap:6px;margin:0;flex-wrap:wrap">
+            <AlertCircle style="width:12px;height:12px;flex-shrink:0" />
+            <span>Flex 模式仅支持 <code style="font-family:var(--font-mono)">global</code> 区域，当前为 <code style="font-family:var(--font-mono)">{vLocation.trim()}</code>。</span>
+            <button
+              type="button"
+              onclick={() => (vLocation = "global")}
+              style="background:none;border:none;padding:0;color:var(--accent);font:inherit;font-size:11px;font-weight:600;cursor:pointer;text-decoration:underline"
+            >
+              切换为 global
+            </button>
+          </p>
+        {/if}
+      </div>
     </div>
   {/if}
 

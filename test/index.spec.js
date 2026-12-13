@@ -7,6 +7,7 @@ import {
 import { describe, it, expect, beforeAll, vi } from "vitest";
 import worker from "../src";
 import { hashKey } from "../src/crypto.js";
+import { saveProvider, getProvider } from "../src/config.js";
 
 // Direct DB inserts bypass the admin mutation path — the router's in-memory
 // caches (60s providers / 15min models TTL) only reload when `config_version`
@@ -271,6 +272,172 @@ describe("Vega API", () => {
       expect(row.prompt_tokens).toBe(10);
       expect(row.completion_tokens).toBe(20);
       expect(row.success).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // ---- Vertex AI Flex PayGo (serviceTier) ----
+  it("persists and validates Vertex AI serviceTier config (default off)", async () => {
+    // Default off when omitted
+    const created = await saveProvider(env, {
+      id: "p-vertex-tier-cfg",
+      type: "vertex_ai",
+      name: "Vertex Tier Test",
+      config: { projectId: "demo-proj", location: "global", apiKey: "vk-test-123" },
+      models: ["gemini-2.5-flash"],
+    });
+    expect(created.config.serviceTier).toBeUndefined();
+
+    // Turn on flex
+    const flexOn = await saveProvider(env, {
+      id: "p-vertex-tier-cfg",
+      config: { projectId: "demo-proj", location: "global", serviceTier: "flex" },
+    });
+    expect(flexOn.config.serviceTier).toBe("flex");
+
+    // Partial update without serviceTier preserves flex
+    const partial = await saveProvider(env, {
+      id: "p-vertex-tier-cfg",
+      weight: 3,
+    });
+    expect(partial.config.serviceTier).toBe("flex");
+
+    // Turn off flex by passing empty string
+    const flexOff = await saveProvider(env, {
+      id: "p-vertex-tier-cfg",
+      config: { projectId: "demo-proj", location: "global", serviceTier: "" },
+    });
+    expect(flexOff.config.serviceTier).toBeUndefined();
+    const stored = await getProvider(env, "p-vertex-tier-cfg");
+    expect(stored.config.serviceTier).toBeUndefined();
+
+    // Reject unknown serviceTier
+    await expect(
+      saveProvider(env, {
+        id: "p-vertex-tier-cfg",
+        config: { projectId: "demo-proj", location: "global", serviceTier: "turbo" },
+      })
+    ).rejects.toThrow("serviceTier");
+  });
+
+  it("sends Vertex AI Flex headers only when serviceTier is 'flex'", async () => {
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-std', 'vertex_ai', 'Vertex Std', 1, ?, '[\"gemini-std-model\"]', 5, '[]')"
+    )
+      .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-std-key" }))
+      .run();
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex', 'vertex_ai', 'Vertex Flex', 1, ?, '[\"gemini-flex-model\"]', 5, '[]')"
+    )
+      .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-flex-key", serviceTier: "flex" }))
+      .run();
+    await setConfigVersion("9103");
+
+    const captured = [];
+    const fetchMock = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/chat/completions")) {
+        captured.push({ url, headers: new Headers(init?.headers) });
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion",
+            created: 111,
+            model: "google/gemini-flex-model",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes(":generateContent")) {
+        captured.push({ url, headers: new Headers(init?.headers) });
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: "BBBB" } }] } }],
+            usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 6 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ publisherModels: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      // 1. Standard provider (default off) → no Flex headers
+      let req = new Request("http://example.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-std-model", messages: [{ role: "user", content: "hi" }] }),
+      });
+      let ctx = createExecutionContext();
+      let res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(1);
+      expect(captured[0].headers.get("X-Vertex-AI-LLM-Request-Type")).toBeNull();
+      expect(captured[0].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBeNull();
+
+      // 2. Flex provider via /v1/chat/completions → sends both Flex headers
+      req = new Request("http://example.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-flex-model", messages: [{ role: "user", content: "hi" }] }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(2);
+      expect(captured[1].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[1].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+
+      // 3. Flex provider via /v1beta generateContent → sends both Flex headers
+      req = new Request("http://example.com/v1beta/models/gemini-flex-model:generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(3);
+      expect(captured[2].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[2].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+
+      // 4. Flex provider via /anthropic/v1/messages → sends both Flex headers
+      req = new Request("http://example.com/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "gemini-flex-model", max_tokens: 64, messages: [{ role: "user", content: "hi" }] }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(4);
+      expect(captured[3].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[3].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+
+      // 5. Flex provider via /v1/images/generations (native Vertex :generateContent) → sends both Flex headers
+      req = new Request("http://example.com/v1/images/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-flex-model", prompt: "a dog" }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(5);
+      expect(captured[4].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[4].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
     } finally {
       vi.unstubAllGlobals();
     }

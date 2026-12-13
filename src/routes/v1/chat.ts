@@ -11,7 +11,7 @@ import type { Env } from '../../types.js';
 import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel } from '../../router.js';
 import { createModelFromProvider } from '../../ai-providers.js';
-import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
+import { getVertexAccessToken, getVertexServiceTierHeaders, isVertexApiKeyMode } from '../../google-auth.js';
 import { recordUsage, extractCacheTokens, extractOpenAICacheTokens } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
@@ -377,11 +377,12 @@ async function handleOpenAIDirectStream(
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	// Send both headers: Bearer satisfies the OpenAI-compat endpoint, x-goog-api-key
 	// stays for endpoints that read the native header.
+	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
 	const authHeaders: Record<string, string> = isGoogleStudio
 		? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 		: isVertexApiKey
-			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
-			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
+			? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, ...vertexTierHeaders }
+			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, ...vertexTierHeaders };
 
 	const timeouts = getUpstreamTimeouts(env);
 	// Connect timeout: covers TCP + TLS + waiting for response headers.
@@ -848,11 +849,12 @@ async function handleOpenAIDirectNonStream(
 		const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
 		// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 		// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
+		const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
 		const authHeaders: Record<string, string> = isGoogleStudio
 			? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 			: isVertexApiKey
-				? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }
-				: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` };
+				? { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, ...vertexTierHeaders }
+				: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, ...vertexTierHeaders };
 
 		const timeouts = getUpstreamTimeouts(env);
 		const responseTimeout = createUpstreamTimeout(timeouts.nonStreamTimeoutMs, 'response');

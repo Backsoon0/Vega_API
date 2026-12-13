@@ -150,3 +150,25 @@ export async function getVertexAccessToken(config: Record<string, string>): Prom
 export function isVertexApiKeyMode(config: Record<string, string>): boolean {
 	return !!(config.apiKey);
 }
+
+// ---- Vertex AI Service Tier (Flex PayGo) ----
+
+/**
+ * Vertex AI Flex PayGo HTTP headers:
+ * - `X-Vertex-AI-LLM-Request-Type: shared` bypasses dedicated Provisioned Throughput
+ *   so requests route to the shared PayGo pool.
+ * - `X-Vertex-AI-LLM-Shared-Request-Type: flex` selects the discounted, latency-tolerant
+ *   Flex PayGo tier (global endpoint only).
+ */
+export const VERTEX_FLEX_HEADERS: Readonly<Record<string, string>> = {
+	'X-Vertex-AI-LLM-Request-Type': 'shared',
+	'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
+};
+
+export function isVertexFlexMode(config: Record<string, string> | undefined): boolean {
+	return config?.serviceTier?.trim().toLowerCase() === 'flex';
+}
+
+export function getVertexServiceTierHeaders(config: Record<string, string> | undefined): Record<string, string> {
+	return isVertexFlexMode(config) ? { ...VERTEX_FLEX_HEADERS } : {};
+}

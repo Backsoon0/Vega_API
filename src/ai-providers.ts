@@ -6,7 +6,7 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import type { Provider } from './types.js';
-import { getVertexAccessToken, isVertexApiKeyMode } from './google-auth.js';
+import { getVertexAccessToken, getVertexServiceTierHeaders, isVertexApiKeyMode } from './google-auth.js';
 
 // Cache of the verified working base URL for each Vertex model, keyed by
 // `${projectId}:${location}:${modelId}`. Avoids re-running the 404 fallback on
@@ -81,6 +81,7 @@ export function createModelFromProvider(
 			// candidate base URLs. Cancels discarded response bodies and caches the
 			// working base on success.
 			const vertexFetch = async (url: any, init?: any): Promise<Response> => {
+				const tierHeaders = getVertexServiceTierHeaders(provider.config);
 				const run = async (u: any): Promise<Response> => {
 					const headers = new Headers(init?.headers);
 					if (jwtConfig) {
@@ -89,6 +90,9 @@ export function createModelFromProvider(
 						headers.set('x-goog-user-project', projectId);
 						// Remove empty x-goog-api-key that the provider may inject
 						headers.delete('x-goog-api-key');
+					}
+					for (const [k, v] of Object.entries(tierHeaders)) {
+						headers.set(k, v);
 					}
 					return fetch(u, { ...init, headers });
 				};

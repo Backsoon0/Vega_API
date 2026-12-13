@@ -21,7 +21,7 @@ import type { Context } from 'hono';
 import type { Env } from '../../types.js';
 import type { ProviderMatch } from '../../router.js';
 import { findProviderForModel } from '../../router.js';
-import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
+import { getVertexAccessToken, getVertexServiceTierHeaders, isVertexApiKeyMode } from '../../google-auth.js';
 import { recordUsage } from '../../usage.js';
 import { getFailoverEnabled } from '../../config.js';
 import { getClientKeyName } from '../../middleware/auth.js';
@@ -174,10 +174,11 @@ async function handleGoogleImageGeneration(
 		headers = { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey };
 	} else {
 		const loc = cfg.location || 'global';
+		const tierHeaders = getVertexServiceTierHeaders(cfg);
 		url = `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/locations/${encodeURIComponent(loc)}/publishers/google/models/${encodeURIComponent(modelId)}:generateContent`;
 		headers = isVertexApiKeyMode(cfg)
-			? { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey }
-			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${await getVertexAccessToken(cfg)}` };
+			? { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey, ...tierHeaders }
+			: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${await getVertexAccessToken(cfg)}`, ...tierHeaders };
 	}
 
 	const upstreamBody = {

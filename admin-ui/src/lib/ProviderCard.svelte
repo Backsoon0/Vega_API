@@ -100,6 +100,12 @@
     <div style="flex:1;min-width:0">
       <div class="row" style="flex-wrap:wrap;gap:8px">
         <span style="font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{provider.name}</span>
+        {#if provider.type === "vertex_ai" && provider.config?.serviceTier === "flex"}
+          <span
+            title="已开启 Vertex AI Flex PayGo 慢速低价模式"
+            style="font-size:10px;font-weight:600;color:var(--vertex);background:var(--vertex-soft);border:1px solid rgba(129,140,248,.25);padding:1px 7px;border-radius:999px"
+          >Flex</span>
+        {/if}
         {#if (provider.hiddenModels || []).length > 0}
           <span style="font-size:10px;color:var(--muted);background:var(--input);border:1px solid var(--b-def);padding:1px 7px;border-radius:999px">隐藏 {(provider.hiddenModels || []).length}</span>
         {/if}

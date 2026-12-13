@@ -17,7 +17,7 @@ import { streamText, generateText } from 'ai';
 import type { Env, Provider } from '../../types.js';
 import { getProvider } from '../../config.js';
 import { createModelFromProvider } from '../../ai-providers.js';
-import { getVertexAccessToken, isVertexApiKeyMode } from '../../google-auth.js';
+import { getVertexAccessToken, getVertexServiceTierHeaders, isVertexApiKeyMode } from '../../google-auth.js';
 import { PROVIDER_HANDLERS, withTimeout } from '../../router.js';
 import { anySignal } from '../../request-util.js';
 import { getUpstreamTimeouts, createUpstreamTimeout } from '../../upstream-timeout.js';
@@ -183,6 +183,7 @@ async function buildDirectRequest(
 				? inModelId
 				: 'google/' + inModelId;
 			headers['x-goog-user-project'] = cfg.projectId;
+			Object.assign(headers, getVertexServiceTierHeaders(cfg));
 			if (isVertexApiKeyMode(cfg)) {
 				headers['x-goog-api-key'] = cfg.apiKey;
 			} else {

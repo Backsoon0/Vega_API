@@ -186,6 +186,9 @@ function validateProviderConfig(type: string, config: Record<string, string>): v
     if (config.location && !/^[a-z0-9-]{1,64}$/.test(config.location)) {
       throw new Error('Invalid Vertex AI location (must match ^[a-z0-9-]+$)');
     }
+    if (config.serviceTier && !['standard', 'flex'].includes(config.serviceTier)) {
+      throw new Error('Invalid Vertex AI serviceTier (must be "standard" or "flex")');
+    }
   }
 }
 
@@ -362,6 +365,16 @@ export async function saveProvider(
     } else if (hasApiKeyField && !('serviceAccountEmail' in config) && !('privateKey' in config)) {
       delete encryptedConfig.serviceAccountEmail;
       delete encryptedConfig.privateKey;
+    }
+    // Normalize serviceTier: default ("standard" / empty) omits the field so
+    // turning Flex off cleanly removes it instead of keeping an old value.
+    if ('serviceTier' in config) {
+      const tier = config.serviceTier.trim().toLowerCase();
+      if (!tier || tier === 'standard') {
+        delete encryptedConfig.serviceTier;
+      } else {
+        encryptedConfig.serviceTier = tier;
+      }
     }
   }
 
