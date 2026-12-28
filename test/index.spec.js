@@ -321,14 +321,14 @@ describe("Vega API", () => {
     ).rejects.toThrow("serviceTier");
   });
 
-  it("sends Vertex AI Flex headers only when serviceTier is 'flex'", async () => {
+  it("sends Vertex AI Flex headers only for supported models when serviceTier is 'flex'", async () => {
     await env.DB.prepare(
       "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-std', 'vertex_ai', 'Vertex Std', 1, ?, '[\"gemini-std-model\"]', 5, '[]')"
     )
       .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-std-key" }))
       .run();
     await env.DB.prepare(
-      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex', 'vertex_ai', 'Vertex Flex', 1, ?, '[\"gemini-flex-model\"]', 5, '[]')"
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex', 'vertex_ai', 'Vertex Flex', 1, ?, '[\"gemini-3.5-flash\", \"gemini-3.1-flash-image\", \"gemini-4-neon\"]', 5, '[]')"
     )
       .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-flex-key", serviceTier: "flex" }))
       .run();
@@ -344,7 +344,7 @@ describe("Vega API", () => {
             id: "chatcmpl-test",
             object: "chat.completion",
             created: 111,
-            model: "google/gemini-flex-model",
+            model: "google/gemini-3.5-flash",
             choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
             usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
           }),
@@ -383,11 +383,11 @@ describe("Vega API", () => {
       expect(captured[0].headers.get("X-Vertex-AI-LLM-Request-Type")).toBeNull();
       expect(captured[0].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBeNull();
 
-      // 2. Flex provider via /v1/chat/completions → sends both Flex headers
+      // 2. Flex provider via /v1/chat/completions (supported model) → sends both Flex headers
       req = new Request("http://example.com/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "gemini-flex-model", messages: [{ role: "user", content: "hi" }] }),
+        body: JSON.stringify({ model: "gemini-3.5-flash", messages: [{ role: "user", content: "hi" }] }),
       });
       ctx = createExecutionContext();
       res = await worker.fetch(req, env, ctx);
@@ -397,8 +397,8 @@ describe("Vega API", () => {
       expect(captured[1].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
       expect(captured[1].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
 
-      // 3. Flex provider via /v1beta generateContent → sends both Flex headers
-      req = new Request("http://example.com/v1beta/models/gemini-flex-model:generateContent", {
+      // 3. Flex provider via /v1beta generateContent (supported model) → sends both Flex headers
+      req = new Request("http://example.com/v1beta/models/gemini-3.5-flash:generateContent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
@@ -411,11 +411,11 @@ describe("Vega API", () => {
       expect(captured[2].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
       expect(captured[2].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
 
-      // 4. Flex provider via /anthropic/v1/messages → sends both Flex headers
+      // 4. Flex provider via /anthropic/v1/messages (supported model) → sends both Flex headers
       req = new Request("http://example.com/anthropic/v1/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
-        body: JSON.stringify({ model: "gemini-flex-model", max_tokens: 64, messages: [{ role: "user", content: "hi" }] }),
+        body: JSON.stringify({ model: "gemini-3.5-flash", max_tokens: 64, messages: [{ role: "user", content: "hi" }] }),
       });
       ctx = createExecutionContext();
       res = await worker.fetch(req, env, ctx);
@@ -425,11 +425,11 @@ describe("Vega API", () => {
       expect(captured[3].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
       expect(captured[3].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
 
-      // 5. Flex provider via /v1/images/generations (native Vertex :generateContent) → sends both Flex headers
+      // 5. Flex provider via /v1/images/generations (supported image model) → sends both Flex headers
       req = new Request("http://example.com/v1/images/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "gemini-flex-model", prompt: "a dog" }),
+        body: JSON.stringify({ model: "gemini-3.1-flash-image", prompt: "a dog" }),
       });
       ctx = createExecutionContext();
       res = await worker.fetch(req, env, ctx);
@@ -438,6 +438,20 @@ describe("Vega API", () => {
       expect(captured).toHaveLength(5);
       expect(captured[4].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
       expect(captured[4].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+
+      // 6. Flex provider via /v1/chat/completions (unsupported model: gemini-4-neon) → skips Flex headers
+      req = new Request("http://example.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "hi" }] }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(captured).toHaveLength(6);
+      expect(captured[5].headers.get("X-Vertex-AI-LLM-Request-Type")).toBeNull();
+      expect(captured[5].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -445,7 +459,7 @@ describe("Vega API", () => {
 
   it("extracts all system messages into instructions on AI SDK paths (Vertex Flex)", async () => {
     await env.DB.prepare(
-      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex-sys', 'vertex_ai', 'Vertex Flex Sys', 1, ?, '[\"gemini-flex-sys-model\"]', 5, '[]')"
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex-sys', 'vertex_ai', 'Vertex Flex Sys', 1, ?, '[\"gemini-3.8-flash\", \"gemini-4-neon\"]', 5, '[]')"
     )
       .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-flex-key", serviceTier: "flex" }))
       .run();
@@ -509,7 +523,7 @@ describe("Vega API", () => {
     vi.stubGlobal("fetch", fetchMock);
     try {
       // 1. /v1beta stream with systemInstruction + replayed functionCall (AI SDK path)
-      let req = new Request("http://example.com/v1beta/models/gemini-flex-sys-model:streamGenerateContent?alt=sse", {
+      let req = new Request("http://example.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -533,7 +547,7 @@ describe("Vega API", () => {
       expect(captured[0].body?.systemInstruction?.parts?.[0]?.text).toBe("Be concise.");
 
       // 2. /v1beta non-stream with system_instruction + replayed functionCall (AI SDK path)
-      req = new Request("http://example.com/v1beta/models/gemini-flex-sys-model:generateContent", {
+      req = new Request("http://example.com/v1beta/models/gemini-3.8-flash:generateContent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -559,7 +573,7 @@ describe("Vega API", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "gemini-flex-sys-model",
+          model: "gemini-3.8-flash",
           stream: true,
           messages: [
             { role: "system", content: "Rule one." },

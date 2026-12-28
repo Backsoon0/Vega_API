@@ -368,11 +368,36 @@
           <div style="display:flex;flex-direction:column;gap:2px;min-width:0">
             <span style="font-size:12.5px;font-weight:600;color:var(--fg)">慢速低价模式 (Flex PayGo)</span>
             <span style="font-size:11px;color:var(--muted);line-height:1.4">
-              通过 Vertex AI Flex 队列请求，可降低约 50% 费用，但延迟更高且更容易限流（默认关闭）
+              仅对支持 Flex 的模型（<code style="font-family:var(--font-mono)">global</code> 区域）发送 Flex 请求头，约省 50% 费用；不支持的模型自动走 Standard（默认关闭）
             </span>
           </div>
           <span class="switch {vFlexMode ? 'on' : ''}" style="flex-shrink:0"></span>
         </button>
+        {#if vFlexMode}
+          <div style="display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--b-def)">
+            <span style="font-size:11px;color:var(--muted)">
+              当前支持 Flex PayGo 的 Gemini 模型（仅 <code style="font-family:var(--font-mono)">global</code> 端点，其余模型自动回退 Standard）：
+            </span>
+            <div style="display:flex;flex-wrap:wrap;gap:4px">
+              {#each [
+                "gemini-3.8-flash-cyber",
+                "gemini-3.8-flash",
+                "gemini-3.7-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-pro-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-3-flash-preview",
+                "gemini-3-pro-image",
+                "gemini-3.1-flash-image",
+                "gemini-3.1-flash-lite-image",
+              ] as flexModel}
+                <code style="font-family:var(--font-mono);font-size:10.5px;color:var(--fg-2);background:var(--input);border:1px solid var(--b-def);border-radius:6px;padding:1px 6px">{flexModel}</code>
+              {/each}
+            </div>
+          </div>
+        {/if}
         {#if vFlexMode && vLocation.trim() && vLocation.trim() !== "global"}
           <p style="font-size:11px;color:var(--warning);display:flex;align-items:center;gap:6px;margin:0;flex-wrap:wrap">
             <AlertCircle style="width:12px;height:12px;flex-shrink:0" />

@@ -183,7 +183,7 @@ async function buildDirectRequest(
 				? inModelId
 				: 'google/' + inModelId;
 			headers['x-goog-user-project'] = cfg.projectId;
-			Object.assign(headers, getVertexServiceTierHeaders(cfg));
+			Object.assign(headers, getVertexServiceTierHeaders(cfg, inModelId));
 			if (isVertexApiKeyMode(cfg)) {
 				headers['x-goog-api-key'] = cfg.apiKey;
 			} else {

@@ -174,7 +174,7 @@ async function handleGoogleImageGeneration(
 		headers = { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey };
 	} else {
 		const loc = cfg.location || 'global';
-		const tierHeaders = getVertexServiceTierHeaders(cfg);
+		const tierHeaders = getVertexServiceTierHeaders(cfg, modelId);
 		url = `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/locations/${encodeURIComponent(loc)}/publishers/google/models/${encodeURIComponent(modelId)}:generateContent`;
 		headers = isVertexApiKeyMode(cfg)
 			? { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey, ...tierHeaders }

@@ -165,10 +165,47 @@ export const VERTEX_FLEX_HEADERS: Readonly<Record<string, string>> = {
 	'X-Vertex-AI-LLM-Shared-Request-Type': 'flex',
 };
 
+/**
+ * Gemini models supported by Vertex AI Flex PayGo (global endpoint only).
+ * Requests for other models skip Flex headers automatically so they don't fail
+ * with `Flex API is not supported for model: ...`.
+ */
+export const VERTEX_FLEX_SUPPORTED_MODELS: ReadonlySet<string> = new Set([
+	'gemini-3.8-flash-cyber',
+	'gemini-3.8-flash',
+	'gemini-3.7-flash',
+	'gemini-3.6-flash',
+	'gemini-3.5-flash',
+	'gemini-3.5-flash-lite',
+	'gemini-3.1-pro-preview',
+	'gemini-3.1-flash-lite',
+	'gemini-3-flash-preview',
+	'gemini-3-pro-image',
+	'gemini-3.1-flash-image',
+	'gemini-3.1-flash-lite-image',
+]);
+
+function normalizeVertexModelId(modelId: string): string {
+	return modelId
+		.trim()
+		.toLowerCase()
+		.replace(/^(publishers\/google\/models\/|google\/|models\/)+/, '');
+}
+
+export function isVertexFlexModelSupported(modelId: string | undefined): boolean {
+	if (!modelId) return false;
+	return VERTEX_FLEX_SUPPORTED_MODELS.has(normalizeVertexModelId(modelId));
+}
+
 export function isVertexFlexMode(config: Record<string, string> | undefined): boolean {
 	return config?.serviceTier?.trim().toLowerCase() === 'flex';
 }
 
-export function getVertexServiceTierHeaders(config: Record<string, string> | undefined): Record<string, string> {
-	return isVertexFlexMode(config) ? { ...VERTEX_FLEX_HEADERS } : {};
+export function getVertexServiceTierHeaders(
+	config: Record<string, string> | undefined,
+	modelId?: string,
+): Record<string, string> {
+	if (!isVertexFlexMode(config)) return {};
+	if (modelId !== undefined && !isVertexFlexModelSupported(modelId)) return {};
+	return { ...VERTEX_FLEX_HEADERS };
 }

@@ -81,7 +81,7 @@ export function createModelFromProvider(
 			// candidate base URLs. Cancels discarded response bodies and caches the
 			// working base on success.
 			const vertexFetch = async (url: any, init?: any): Promise<Response> => {
-				const tierHeaders = getVertexServiceTierHeaders(provider.config);
+				const tierHeaders = getVertexServiceTierHeaders(provider.config, modelId);
 				const run = async (u: any): Promise<Response> => {
 					const headers = new Headers(init?.headers);
 					if (jwtConfig) {

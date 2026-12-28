@@ -383,7 +383,7 @@ async function handleOpenAIDirectStream(
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
 	// Send both headers: Bearer satisfies the OpenAI-compat endpoint, x-goog-api-key
 	// stays for endpoints that read the native header.
-	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
+	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config, provider.matchedModel || modelId) : {};
 	const authHeaders: Record<string, string> = isGoogleStudio
 		? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 		: isVertexApiKey
@@ -855,7 +855,7 @@ async function handleOpenAIDirectNonStream(
 		const isGoogleCompat = isGoogleStudio || isVertexOpenAI;
 		// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 		// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
-		const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
+		const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config, provider.matchedModel || modelId) : {};
 		const authHeaders: Record<string, string> = isGoogleStudio
 			? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 			: isVertexApiKey

@@ -417,7 +417,7 @@ async function handleGeminiDirectStream(
 	}
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
-	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
+	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config, provider.matchedModel || rawModelId) : {};
 	const authHeaders: Record<string, string> = isGoogleStudio
 		? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 		: isVertexApiKey
@@ -773,7 +773,7 @@ async function handleGeminiDirectNonStream(
 	}
 	// Google's OpenAI-compat layer authenticates via `Authorization: Bearer <API key>`
 	// (x-goog-api-key alone returns 400 "Missing or invalid Authorization header").
-	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config) : {};
+	const vertexTierHeaders = isVertexOpenAI ? getVertexServiceTierHeaders(provider.provider.config, provider.matchedModel || rawModelId) : {};
 	const authHeaders: Record<string, string> = isGoogleStudio
 		? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, 'x-goog-api-key': apiKey }
 		: isVertexApiKey
