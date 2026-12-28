@@ -210,12 +210,13 @@ function anthropicToAISDK(body: Record<string, unknown>): {
 	const anthropicMessages = (body.messages as Array<Record<string, unknown>>) || [];
 	const systemPrompt = body.system;
 
-	let system: string | undefined;
+	const systemParts: string[] = [];
 
 	if (systemPrompt) {
-		system = typeof systemPrompt === 'string'
+		const topSys = typeof systemPrompt === 'string'
 			? systemPrompt
 			: (Array.isArray(systemPrompt) ? systemPrompt.map((b: any) => b.text || '').join('\n') : String(systemPrompt));
+		if (topSys.length > 0) systemParts.push(topSys);
 	}
 
 	const messages: Array<{
@@ -226,6 +227,15 @@ function anthropicToAISDK(body: Record<string, unknown>): {
 	for (const msg of anthropicMessages) {
 		const role = String(msg.role || 'user');
 		const content = msg.content;
+		if (role === 'system' || role === 'developer') {
+			const sysText = typeof content === 'string'
+				? content
+				: Array.isArray(content)
+					? content.filter((b: any) => b?.type === 'text').map((b: any) => String(b.text || '')).join('\n')
+					: '';
+			if (sysText.length > 0) systemParts.push(sysText);
+			continue;
+		}
 		if (typeof content === 'string') {
 			messages.push({ role, content: [{ type: 'text', text: content }] });
 		} else if (Array.isArray(content)) {
@@ -255,7 +265,7 @@ function anthropicToAISDK(body: Record<string, unknown>): {
 		}
 	}
 
-	return { messages, system };
+	return { messages, system: systemParts.length > 0 ? systemParts.join('\n\n') : undefined };
 }
 
 /**
@@ -864,7 +874,7 @@ async function handleAnthropicStream(
 	const result = streamText({
 		model,
 		messages: messages as any,
-		system,
+		instructions: system,
 		maxOutputTokens: body.max_tokens as number | undefined,
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,
@@ -1277,7 +1287,7 @@ async function handleAnthropicNonStream(
 	const result = await generateText({
 		model,
 		messages: messages as any,
-		system,
+		instructions: system,
 		maxOutputTokens: body.max_tokens as number | undefined,
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,

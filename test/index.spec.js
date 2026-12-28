@@ -443,6 +443,186 @@ describe("Vega API", () => {
     }
   });
 
+  it("extracts all system messages into instructions on AI SDK paths (Vertex Flex)", async () => {
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-vertex-flex-sys', 'vertex_ai', 'Vertex Flex Sys', 1, ?, '[\"gemini-flex-sys-model\"]', 5, '[]')"
+    )
+      .bind(JSON.stringify({ projectId: "demo-proj", location: "global", apiKey: "vk-flex-key", serviceTier: "flex" }))
+      .run();
+    await env.DB.prepare(
+      "INSERT INTO providers (id, type, name, enabled, config, models, weight, hidden_models) VALUES ('p-anth-sys', 'anthropic', 'Anthropic Sys', 1, ?, '[\"claude-sys-model\"]', 5, '[]')"
+    )
+      .bind(JSON.stringify({ apiKey: "ak-sys-key" }))
+      .run();
+    await setConfigVersion("9104");
+
+    const captured = [];
+    const fetchMock = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      const headers = new Headers(init?.headers);
+      let body = null;
+      if (typeof init?.body === "string") {
+        try { body = JSON.parse(init.body); } catch { body = init.body; }
+      }
+      if (url.includes("api.anthropic.com") && url.includes("/v1/messages")) {
+        captured.push({ url, headers, body });
+        const sse =
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sys-model", stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n` +
+          `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } })}\n\n` +
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n` +
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } })}\n\n` +
+          `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes(":streamGenerateContent")) {
+        captured.push({ url, headers, body });
+        const sse =
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+          })}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes(":generateContent")) {
+        captured.push({ url, headers, body });
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ publisherModels: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      // 1. /v1beta stream with systemInstruction + replayed functionCall (AI SDK path)
+      let req = new Request("http://example.com/v1beta/models/gemini-flex-sys-model:streamGenerateContent?alt=sse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: "Be concise." }] },
+          contents: [
+            { role: "user", parts: [{ text: "weather?" }] },
+            { role: "model", parts: [{ functionCall: { name: "get_weather", args: { city: "NYC" } } }] },
+            { role: "user", parts: [{ functionResponse: { name: "get_weather", response: { temp: 20 } } }] },
+          ],
+        }),
+      });
+      let ctx = createExecutionContext();
+      let res = await worker.fetch(req, env, ctx);
+      const v1betaStreamText = await res.text();
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(v1betaStreamText).toContain('"text":"ok"');
+      expect(captured).toHaveLength(1);
+      expect(captured[0].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[0].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+      expect(captured[0].body?.systemInstruction?.parts?.[0]?.text).toBe("Be concise.");
+
+      // 2. /v1beta non-stream with system_instruction + replayed functionCall (AI SDK path)
+      req = new Request("http://example.com/v1beta/models/gemini-flex-sys-model:generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: "Reply briefly." }] },
+          contents: [
+            { role: "user", parts: [{ text: "time?" }] },
+            { role: "model", parts: [{ functionCall: { name: "get_time", args: {} } }] },
+            { role: "user", parts: [{ functionResponse: { name: "get_time", response: { now: "12:00" } } }] },
+          ],
+        }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      const v1betaJson = await res.json();
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(v1betaJson.candidates?.[0]?.content?.parts?.[0]?.text).toBe("ok");
+      expect(captured).toHaveLength(2);
+      expect(captured[1].body?.systemInstruction?.parts?.[0]?.text).toBe("Reply briefly.");
+
+      // 3. /v1 stream with multiple system/developer messages + replayed tool_calls (AI SDK path)
+      req = new Request("http://example.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-flex-sys-model",
+          stream: true,
+          messages: [
+            { role: "system", content: "Rule one." },
+            { role: "developer", content: "Rule two." },
+            { role: "user", content: "weather?" },
+            {
+              role: "assistant",
+              content: null,
+              tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: "{\"city\":\"NYC\"}" } }],
+            },
+            { role: "tool", tool_call_id: "call_1", content: "{\"temp\":20}" },
+          ],
+        }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      const v1StreamText = await res.text();
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(v1StreamText).toContain('"content":"ok"');
+      expect(captured).toHaveLength(3);
+      expect(captured[2].headers.get("X-Vertex-AI-LLM-Request-Type")).toBe("shared");
+      expect(captured[2].headers.get("X-Vertex-AI-LLM-Shared-Request-Type")).toBe("flex");
+      const v1SysText = captured[2].body?.systemInstruction?.parts?.map((p) => p.text).join("\n");
+      expect(v1SysText).toContain("Rule one.");
+      expect(v1SysText).toContain("Rule two.");
+
+      // 4. /anthropic stream with top-level system + stray system message in messages (AI SDK path)
+      req = new Request("http://example.com/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({
+          model: "claude-sys-model",
+          stream: true,
+          max_tokens: 64,
+          system: "Top rule.",
+          messages: [
+            { role: "system", content: "Inline rule." },
+            { role: "user", content: "hi" },
+          ],
+        }),
+      });
+      ctx = createExecutionContext();
+      res = await worker.fetch(req, env, ctx);
+      const anthStreamText = await res.text();
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(anthStreamText).toContain('"text":"ok"');
+      expect(captured).toHaveLength(4);
+      const anthSys = captured[3].body?.system;
+      const anthSysText = typeof anthSys === "string"
+        ? anthSys
+        : Array.isArray(anthSys)
+          ? anthSys.map((b) => b.text || "").join("\n")
+          : "";
+      expect(anthSysText).toContain("Top rule.");
+      expect(anthSysText).toContain("Inline rule.");
+      expect((captured[3].body?.messages || []).some((m) => m.role === "system")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   // ---- Per-key quota ----
   // NOTE: this test must stay last — inserting an api_keys row turns off public
   // mode, so the earlier unauthenticated tests must already have run.

@@ -59,23 +59,29 @@ function escJson(s: string): string {
 }
 
 /**
- * Extract system/developer message content from the messages array.
- * Removes system/developer messages in-place and returns the text.
- * The text is passed as the top-level `system` parameter to streamText.
+ * Extract ALL system/developer message contents from the messages array.
+ * Removes system/developer messages in-place and joins non-empty texts.
+ * Passed as the top-level `instructions` parameter to streamText/generateText
+ * (ai@7 rejects any `role: 'system'` entry left inside `messages`).
  */
 function extractSystem(messages: Array<{ role: string; content: unknown }>): string | undefined {
-	const idx = messages.findIndex((m) => m.role === 'system' || m.role === 'developer');
-	if (idx >= 0) {
-		const sysMsg = messages.splice(idx, 1)[0];
-		if (typeof sysMsg.content === 'string') return sysMsg.content;
-		if (Array.isArray(sysMsg.content)) {
-			return sysMsg.content
-				.filter((p: any) => p.type === 'text')
-				.map((p: any) => p.text)
+	const parts: string[] = [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== 'system' && m.role !== 'developer') continue;
+		messages.splice(i, 1);
+		let text = '';
+		if (typeof m.content === 'string') {
+			text = m.content;
+		} else if (Array.isArray(m.content)) {
+			text = m.content
+				.filter((p: any) => p?.type === 'text')
+				.map((p: any) => String(p.text ?? ''))
 				.join('\n');
 		}
+		if (text.length > 0) parts.unshift(text);
 	}
-	return undefined;
+	return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
 /**
@@ -981,7 +987,7 @@ async function handleOpenAIStream(
 	const result = streamText({
 		model,
 		messages: messages as any,
-		system,
+		instructions: system,
 		maxOutputTokens: body.max_tokens as number | undefined,
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,
@@ -1306,7 +1312,7 @@ async function handleOpenAINonStream(
 	const result = await generateText({
 		model,
 		messages: messages as any,
-		system,
+		instructions: system,
 		maxOutputTokens: body.max_tokens as number | undefined,
 		temperature: body.temperature as number | undefined,
 		topP: body.top_p as number | undefined,

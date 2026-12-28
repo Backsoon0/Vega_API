@@ -221,14 +221,18 @@ function geminiToAISDK(body: Record<string, unknown>): {
 	system?: string;
 } {
 	const contents = (body.contents as Array<Record<string, unknown>>) || [];
-	const systemInstruction = body.systemInstruction as { parts?: Array<{ text: string }> } | undefined;
+	const systemInstruction = (body.systemInstruction ?? body.system_instruction) as
+		| { parts?: Array<{ text?: string }> }
+		| undefined;
 
 	const messages: Array<{ role: string; content: any }> = [];
+	const systemParts: string[] = [];
 	if (systemInstruction?.parts) {
-		messages.push({
-			role: 'system',
-			content: [{ type: 'text', text: systemInstruction.parts.map((p) => p.text).join('\n') }],
-		});
+		const text = systemInstruction.parts
+			.map((p) => (typeof p?.text === 'string' ? p.text : ''))
+			.filter((t) => t.length > 0)
+			.join('\n');
+		if (text.length > 0) systemParts.push(text);
 	}
 
 	// Build a synthetic id per functionCall and match functionResponse by name
@@ -248,7 +252,13 @@ function geminiToAISDK(body: Record<string, unknown>): {
 		const parts = (c.parts as Array<Record<string, unknown>>) || [];
 		const rawRole = String(c.role || 'user');
 
-		if (rawRole === 'model') {
+		if (rawRole === 'system' || rawRole === 'developer') {
+			const text = parts
+				.map((p) => (typeof p?.text === 'string' ? p.text : ''))
+				.filter((t) => t.length > 0)
+				.join('\n');
+			if (text.length > 0) systemParts.push(text);
+		} else if (rawRole === 'model') {
 			const content: any[] = [];
 			for (const p of parts) {
 				if (p.thought) continue; // reasoning can't be re-signed
@@ -296,7 +306,7 @@ function geminiToAISDK(body: Record<string, unknown>): {
 		}
 	}
 
-	return { messages };
+	return { messages, system: systemParts.length > 0 ? systemParts.join('\n\n') : undefined };
 }
 
 /**
@@ -844,7 +854,7 @@ async function handleGeminiStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const model = createModelFromProvider(provider.provider, provider.matchedModel);
-	const { messages } = geminiToAISDK(body);
+	const { messages, system } = geminiToAISDK(body);
 	const genConfig = body.generationConfig as Record<string, unknown> | undefined;
 
 	const timeouts = getUpstreamTimeouts(env);
@@ -860,6 +870,7 @@ async function handleGeminiStream(
 	const result = streamText({
 		model,
 		messages: messages as any,
+		instructions: system,
 		maxOutputTokens: genConfig?.maxOutputTokens as number | undefined,
 		temperature: genConfig?.temperature as number | undefined,
 		topP: genConfig?.topP as number | undefined,
@@ -1135,7 +1146,7 @@ async function handleGeminiNonStream(
 	isLastAttempt: boolean,
 ): Promise<Response> {
 	const model = createModelFromProvider(provider.provider, provider.matchedModel);
-	const { messages } = geminiToAISDK(body);
+	const { messages, system } = geminiToAISDK(body);
 	const genConfig = body.generationConfig as Record<string, unknown> | undefined;
 
 	const timeouts = getUpstreamTimeouts(env);
@@ -1151,6 +1162,7 @@ async function handleGeminiNonStream(
 	const result = await generateText({
 		model,
 		messages: messages as any,
+		instructions: system,
 		maxOutputTokens: genConfig?.maxOutputTokens as number | undefined,
 		temperature: genConfig?.temperature as number | undefined,
 		topP: genConfig?.topP as number | undefined,
