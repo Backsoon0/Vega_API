@@ -1,0 +1,217 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  secret-scan:
+    name: Secret Scan (TruffleHog)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan for leaked secrets
+        uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
+        with:
+          path: ./
+          extra_args: --only-verified
+
+  dependency-audit:
+    name: Dependency Audit (pnpm & npm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24
+
+      - name: Audit lockfiles (no install scripts executed)
+        shell: bash
+        run: |
+          set +e
+          status=0
+
+          echo "### Dependency Security Audit" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::group::pnpm audit (production, high+)"
+          pnpm audit --prod --audit-level=high
+          pnpm_prod_rc=$?
+          echo "::endgroup::"
+
+          echo "::group::pnpm audit (all dependencies, critical)"
+          pnpm audit --audit-level=critical
+          pnpm_all_rc=$?
+          echo "::endgroup::"
+
+          echo "::group::npm audit (package-lock-only, production, high+)"
+          npm audit --package-lock-only --omit=dev --audit-level=high
+          npm_prod_rc=$?
+          echo "::endgroup::"
+
+          {
+            echo "| Check | Scope | Threshold | Result |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`pnpm audit\` | production (root + admin-ui) | high+ | $([ "$pnpm_prod_rc" -eq 0 ] && echo 'PASS' || echo 'FAIL') |"
+            echo "| \`pnpm audit\` | all workspaces (incl. dev) | critical | $([ "$pnpm_all_rc" -eq 0 ] && echo 'PASS' || echo 'FAIL') |"
+            echo "| \`npm audit\` | package-lock-only (prod) | high+ | $([ "$npm_prod_rc" -eq 0 ] && echo 'PASS' || echo 'FAIL') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$pnpm_prod_rc" -ne 0 ] || [ "$pnpm_all_rc" -ne 0 ] || [ "$npm_prod_rc" -ne 0 ]; then
+            status=1
+          fi
+          exit "$status"
+
+  semgrep-sast:
+    name: SAST (Semgrep OSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Run Semgrep OSS scan
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/semgrep"
+          chmod 777 "${RUNNER_TEMP}/semgrep"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${RUNNER_TEMP}/semgrep:/out" \
+            -w /src \
+            semgrep/semgrep:latest \
+            semgrep scan \
+              --config p/typescript \
+              --config p/owasp-top-ten \
+              --config p/security-audit \
+              --config p/dockerfile \
+              --config p/secrets \
+              --exclude test \
+              --exclude admin-ui/build \
+              --metrics=off \
+              --sarif \
+              --output /out/semgrep.sarif
+
+      - name: Upload Semgrep SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: ${{ runner.temp }}/semgrep/semgrep.sarif
+          category: semgrep
+
+  trivy-scan:
+    name: Trivy (FS, IaC & Container)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy filesystem & IaC scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          skip-dirs: test
+          format: sarif
+          output: trivy-fs.sarif
+
+      - name: Upload Trivy filesystem SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Build Cloud Run container image for scanning
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: docker build -t vega-api:ci-scan .
+
+      - name: Run Trivy container image scan
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: vega-api:ci-scan
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+
+      - name: Upload Trivy container SARIF
+        if: always() && github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+  workflow-audit:
+    name: GitHub Actions Audit (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1e39f8d373aa54ec2f761ee0c382a90848d21b38 # v0.10.0
+        with:
+          inputs: .github
+          advanced-security: true
