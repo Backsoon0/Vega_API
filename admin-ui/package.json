@@ -20,7 +20,7 @@
   "dependencies": {
     "echarts": "^6.1.0",
     "katex": "^0.19.6",
-    "lucide-svelte": "^0.400.0",
+    "lucide-svelte": "^1.0.1",
     "marked": "^18.4.4"
   }
 }
