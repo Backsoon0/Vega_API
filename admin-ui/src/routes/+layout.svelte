@@ -1,6 +1,6 @@
 <script lang="ts">
   import { authToken, checkAuth } from "$lib/api";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import Sidebar from "$lib/Sidebar.svelte";
   import Toast from "$lib/Toast.svelte";
@@ -15,8 +15,7 @@
 
   let collapsed = $derived($sidebarCollapsed);
 
-  // Init from $page directly (Svelte auto-subscribes) — no flash on first render
-  let isDashboard = $state($page.url.pathname.startsWith("/dashboard"));
+  let isDashboard = $derived(page.url.pathname.startsWith("/dashboard"));
 
   const CRUMBS: Record<string, [string, string]> = {
     "/dashboard": ["概览", "Vega API 运行状态一览"],
@@ -26,7 +25,7 @@
     "/dashboard/api-settings": ["API 设置", "管理 AI 提供商与客户端密钥"],
     "/dashboard/settings": ["设置", "路由策略、熔断与显示偏好"],
   };
-  let crumb = $derived(CRUMBS[$page.url.pathname] || ["Vega API", "管理控制台"]);
+  let crumb = $derived(CRUMBS[page.url.pathname] || ["Vega API", "管理控制台"]);
 
   let mobileOpen = $state(false);
   function closeMobile() {
@@ -50,18 +49,17 @@
     { href: "/dashboard/api-settings", label: "API", icon: Settings },
   ];
   function tabActive(href: string): boolean {
-    if (href === "/dashboard") return $page.url.pathname === "/dashboard";
-    return $page.url.pathname.startsWith(href);
+    if (href === "/dashboard") return page.url.pathname === "/dashboard";
+    return page.url.pathname.startsWith(href);
   }
 
   let authCheckSeq = 0;
 
   $effect(() => {
     const token = $authToken;
-    const onDashboard = $page.url.pathname.startsWith("/dashboard");
-    isDashboard = onDashboard;
+    const onDashboard = page.url.pathname.startsWith("/dashboard");
 
-    if ($page.url.pathname === "/" && token) {
+    if (page.url.pathname === "/" && token) {
       goto("/dashboard");
       return;
     }

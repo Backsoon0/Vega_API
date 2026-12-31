@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { goto } from "$app/navigation";
-  import { version } from "$app/environment";
+  import { version } from "$app/env";
   import {
     LayoutDashboard, MessageSquare, Network, ListTodo, Settings, Wrench, LogOut,
     ChevronsLeft, Zap,
@@ -30,8 +30,8 @@
   let collapsed = $derived($sidebarCollapsed);
 
   function isActive(href: string): boolean {
-    if (href === "/dashboard") return $page.url.pathname === "/dashboard";
-    return $page.url.pathname.startsWith(href);
+    if (href === "/dashboard") return page.url.pathname === "/dashboard";
+    return page.url.pathname.startsWith(href);
   }
 
   function go(href: string) {
