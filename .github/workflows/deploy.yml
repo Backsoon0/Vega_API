@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # v5: runs on Node 24 runtime (v4 used Node 20, which GitHub deprecated)
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
