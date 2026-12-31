@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS base
+FROM node:26-slim AS base
 WORKDIR /app
 RUN npm install -g pnpm@10
 
@@ -23,7 +23,7 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY admin-ui/package.json ./admin-ui/package.json
 RUN printf "node-linker=hoisted\n" > .npmrc && pnpm --filter vega-api install --prod --no-frozen-lockfile
 
-FROM node:22-slim AS runner
+FROM node:26-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
