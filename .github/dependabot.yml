@@ -16,14 +16,28 @@ updates:
         update-types:
           - minor
           - patch
+      admin-ui:
+        patterns:
+          - svelte
+          - "@sveltejs/*"
+          - tailwindcss
+          - "@tailwindcss/*"
+          - vite
+          - echarts
+          - katex
+          - lucide-svelte
+          - marked
+        update-types:
+          - minor
+          - patch
       dev-tooling:
         dependency-type: development
         update-types:
           - minor
           - patch
     ignore:
-      # AI SDK packages are mutually version-locked (ai@7.x + @ai-sdk/*@4.x);
-      # core runtime/compiler majors require coordinated upgrades (see AGENTS.md).
+      # Keep coordinated major upgrades manual (AI SDK version lock, Hono 4.x,
+      # SvelteKit 2 / Vite 6, Vitest 3 + vitest-pool-workers compatibility).
       - dependency-name: ai
         update-types: ["version-update:semver-major"]
       - dependency-name: "@ai-sdk/*"
@@ -34,22 +48,14 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
-
-  - package-ecosystem: npm
-    directory: /admin-ui
-    schedule:
-      interval: weekly
-      day: monday
-      time: "04:00"
-      timezone: Asia/Shanghai
-    open-pull-requests-limit: 5
-    groups:
-      admin-ui-deps:
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
+      - dependency-name: "@sveltejs/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: vite
+        update-types: ["version-update:semver-major"]
+      - dependency-name: vitest
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@cloudflare/vitest-pool-workers"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: docker
     directory: /

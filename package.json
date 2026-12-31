@@ -22,7 +22,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.12.4",
     "@cloudflare/workers-types": "^5.20260708.1",
-    "@types/node": "^25.9.3",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3",
     "vitest": "~3.2.0",
     "wrangler": "^4.110.0"
@@ -32,6 +32,22 @@
     "@ai-sdk/google": "^4.0.149",
     "@neondatabase/serverless": "^1.1.0",
     "ai": "^7.1.21",
-    "hono": "^4.12.25"
+    "hono": "^4.13.28"
+  },
+  "overrides": {
+    "devalue": "^5.9.4",
+    "tinypool": "^2.1.2",
+    "undici": "^7.30.5",
+    "vite": "^6.4.6",
+    "zod": "^4.6.7"
+  },
+  "pnpm": {
+    "overrides": {
+      "devalue": "^5.9.4",
+      "tinypool": "^2.1.2",
+      "undici": "^7.30.5",
+      "vite": "^6.4.6",
+      "zod": "^4.6.7"
+    }
   }
 }
